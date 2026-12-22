@@ -1,0 +1,45 @@
+# AGENT 贡献纪律
+
+> **Rust 版说明**：本仓库是 `gh-campus-network` 的 Rust 版。全部功能用 Rust（std-only）重写为单二进制 `campusnet`，源码位于 `src/`，通过 `Cargo.toml` 与 `scripts/build-router.sh` 构建；除此之外，本说明文档正文与 sh 版仓库保持一致。
+
+面向在本仓库工作的 AI / 自动化贡献者。动手前先读本文件；涉及路由器操作的，另见 [SKILL.md](SKILL.md) 的操作纪律。
+
+## 1. 文档描述要模糊化，不列具体域名
+
+- 面向人的说明（CHANGELOG、README、SKILL、reference、页面文案、demo 说明、提交说明、PR 描述等）**不要写“X 个域名合并为一行 / 某站点的 N 个域名……”这类过细描述**，也不要罗列具体域名、站点清单或真实配置里的域名。
+- 需要举例时**最多写一个例子**。用概括说法代替清单：
+  - 不要写：`GitHub 的 10 个域名合并为一行、Steam 的 6 个域名合并为一行、example.ai 的 3 个域名合并为一行`。
+  - 改写为：`按服务或主域归组，同一服务的多个域名合并为一行（如 GitHub）`。
+  - 不要写：`现场追加 a.com、b.net、c.io 等 14 个域名`。
+  - 改写为：`现场追加一批直连正常的域名（例如 github.dev）`。
+- 功能实现所必需的映射表 / 后缀数组 / 白名单可以留在代码里，但不要在文档、CHANGELOG、提交说明里展开。
+- 个人 / 现场信息（真实域名清单、IP、账号、备份文件名中的敏感信息等）不进仓库文档，只写“现场配置已更新 / 已备份”。
+- **修改功能时顺带检查历史描述**：同主题的 CHANGELOG 历史条目、相关 README / SKILL / reference 段落、页面文案与 demo 说明；发现过细的域名清单或逐项数量描述，一并模糊化。
+- 新增内容先脱敏再写入；不确定是否敏感时按敏感处理。
+
+## 2. 文档语言纪律
+
+- 面向人的说明（SKILL、README、reference、CHANGELOG、AGENTS、页面文案、demo 说明、提交说明、PR 描述等）除**专有名词**和**文件名**外，一律不准用英文；状态、动作、结果、策略名都要用中文写。
+- 典型错误是把命令词、策略名直接当成中文句子的成分：
+  - 不要写：`内网访问 1.1.1.1:8888 被 REJECT`。
+  - 应写：`内网访问 1.1.1.1:8888 被拒绝`。
+- 常见对照：`REJECT` → 拒绝，`ACCEPT` → 放行，`DROP` → 丢弃，`pinned` → 已钉住，`failing` → 异常，`unpinned` → 直连，`online` → 在线，`captive` → 待认证，`offline` → 离线，`unknown` → 未知。确需保留原值时，中文在前、原值放反引号附后，如“被拒绝（`REJECT`）”。
+- 允许保留英文的仅限必须逐字照抄的内容：专有名词（OpenWrt、ImmortalWrt、UA3F、Dr.COM、WiFi、HTTP、HTTPS、DoH、IP、MAC、DNS 等）、文件名与路径、命令与参数、代码标识（配置键、字段、函数名）、日志原文、链接。
+- 引用命令输出、日志、报错原文时保持原样，不要翻译；解释与结论用中文。
+
+## 3. 提交纪律
+
+- 未经用户明确要求，不要 `git commit` / `git push`。
+- 提交前确认新增内容已按第 1 节脱敏，并按仓库的隐私检查流程自查（见 [SKILL.md](SKILL.md) 与 `.github/workflows/privacy.yml`）。
+
+## 4. 变量命名纪律
+
+- 脚本（shell / awk / JS 等）里的变量一律用完整可读的英文单词或下划线短语，例如 `host`、`current_ip`、`score_mode`、`probe_ms`、`measure_latency_ms`。
+- **禁止单字母变量名**（`i`、`j`、`k`、`n`、`t`、`x`、`h`、`s`、`c`、`p` 等），也禁止无说明的缩写（`psz`、`ch`、`ct`、`cr`、`bs`、`to_n`、`nmeas`、`maxspd`）。
+- 循环下标也要写清楚：用 `index` / `inner_idx` / `attempt_index`，不要用 `i` / `j`。
+- 内嵌 awk 程序同样适用：数组用 `values` / `ip_list` / `decision_score_list`，循环用 `idx`，临时交换用 `swap_value`；`-v name=` 的参数名必须与 awk 内部变量同步改名。
+- 函数参数、`read` 读入的变量、`for` 循环变量、`case` / `$(( ))` 里的裸变量都在约束内；改完同步更新注释里提到的变量名。
+- 同一短名在不同函数含义不同时，按函数分别取有意义的名字（例如 `score_mode` 里的 `speed_value`、`opt_switch` 里的 `candidate_score`），不要为了省字复用一个含糊名字。
+- **允许保留的短名仅限**：`ip`、`url` 这类通用技术词、位置参数 `$1`/`$2`、外部契约字段（状态行 JSON 的 `h`/`st`/`ip`/`n`/`c`/`sc`/`iv`/`po`/`v`）、环境变量（`EDNS_*` / `DNS_PIN_*`）、文件与目录名。
+- **外部契约不改名**：状态行 JSON 字段、环境变量名、配置文件路径、函数名与调用约定属于对外接口，内部变量重命名时不得改动它们；行为保持不变。
+- 改名后必须跑语法检查与现有测试（如 `sh -n`、`node --check`、`tests/rules-test.sh`），确认行为不变再提交。

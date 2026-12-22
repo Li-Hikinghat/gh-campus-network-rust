@@ -1,0 +1,362 @@
+use std::env;
+use std::fs;
+use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::PermissionsExt;
+use std::thread;
+use std::time::Duration;
+use crate::util::*;
+use crate::netstate;
+
+fn read_opt(path: &str) -> Option<String> {
+    fs::read(path).ok().map(|b| String::from_utf8_lossy(&b).into_owned())
+}
+
+fn ls_perm_string(perm: u32) -> String {
+    let mut b = *b"----------";
+    let flags: [(u32, usize, u8); 9] = [
+        (0o400, 1, b'r'), (0o200, 2, b'w'), (0o100, 3, b'x'),
+        (0o040, 4, b'r'), (0o020, 5, b'w'), (0o010, 6, b'x'),
+        (0o004, 7, b'r'), (0o002, 8, b'w'), (0o001, 9, b'x'),
+    ];
+    for (bit, pos, ch) in flags { if perm & bit != 0 { b[pos] = ch; } }
+    String::from_utf8_lossy(&b).into_owned()
+}
+
+pub fn cred_problem() -> String {
+    let files = env_or("CRED_FILES", "/etc/config/campus-drcom /etc/config/campus-auth-guardian");
+    let mut out: Vec<String> = Vec::new();
+    for f in files.split_whitespace() {
+        let md = match fs::metadata(f) { Ok(m) if !m.is_dir() => m, _ => continue };
+        let owner = if md.uid() == 0 { "root".to_string() } else { md.uid().to_string() };
+        let perm = md.permissions().mode() & 0o777;
+        if perm == 0o600 {
+            if owner != "root" { out.push(format!("{} 属主 {}（应 root）", f, owner)); }
+        } else {
+            out.push(format!("{} 权限 {}（应 -rw-------）", f, ls_perm_string(perm)));
+        }
+    }
+    out.join("\n")
+}
+
+pub fn jesc(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\r' | '\n' => {}
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn pick_net(raw: &str, key: &str) -> String {
+    let bytes = raw.as_bytes(); let len = bytes.len(); let mut i = 0usize;
+    while i < len {
+        if bytes[i] == b'"' {
+            let start = i + 1; let mut j = start;
+            while j < len && (bytes[j].is_ascii_lowercase() || bytes[j] == b'_') { j += 1; }
+            if j > start && j + 2 < len && bytes[j] == b'"' && bytes[j + 1] == b':' && bytes[j + 2] == b'"' {
+                let name = &raw[start..j];
+                let vstart = j + 3; let mut k = vstart;
+                while k < len && bytes[k] != b'"' { k += 1; }
+                if k < len {
+                    if name == key { return raw[vstart..k].to_string(); }
+                    i = k + 1; continue;
+                }
+            }
+            i = start; continue;
+        }
+        i += 1;
+    }
+    String::new()
+}
+fn first_gate_match(line: &str) -> Option<String> {
+    line.strip_prefix("gate=").map(|rest| rest[..rest.bytes().take_while(|b| b.is_ascii_lowercase()).count()].to_string())
+}
+fn first_fails_match(line: &str) -> Option<String> {
+    line.strip_prefix("fails=").map(|rest| rest[..rest.bytes().take_while(|b| b.is_ascii_digit()).count()].to_string())
+}
+fn find_ts(line: &str) -> Option<String> {
+    line.find("ts=").map(|pos| { let rest = &line[pos + 3..]; rest[..rest.bytes().take_while(|b| b.is_ascii_digit()).count()].to_string() })
+}
+
+pub fn health_json() -> String {
+    let ns_raw = read_opt(&env_or("NET_JSON", "/tmp/monitor.ns.json")).map(|s| s.trim().to_string()).unwrap_or_default();
+    let mut net_state = pick_net(&ns_raw, "state");
+    if net_state.is_empty() { net_state = "unknown".into(); }
+    let code = pick_net(&ns_raw, "code");
+    let age = pick_net(&ns_raw, "age");
+    let mut gate = String::new(); let mut gate_reason = String::new();
+    if let Some(data) = read_opt(&env_or("GATE_STATE", "/tmp/disguise-gate.state")) {
+        if !data.is_empty() {
+            let lines: Vec<&str> = data.split('\n').collect();
+            for line in &lines { if let Some(g) = first_gate_match(line) { gate = g; break; } }
+            if lines.len() > 1 { gate_reason = lines[1].trim_end_matches('\r').to_string(); }
+        }
+    }
+    let mut guard = String::new();
+    if let Some(data) = read_opt(&env_or("GUARD_STATE", "/tmp/campus-guard.state")) {
+        if !data.is_empty() { guard = data.replace(['\r', '\n'], ""); }
+    }
+    let mut fails: i64 = 0; let mut fage = String::new();
+    if let Some(data) = read_opt(&env_or("FAIL_FILE", "/tmp/campus-drcom.fail")) {
+        if !data.is_empty() {
+            let mut fs_s = String::new(); let mut fts = String::new();
+            for line in data.split('\n') {
+                if let Some(m) = first_fails_match(line) { if fs_s.is_empty() { fs_s = m; } }
+                if let Some(m) = find_ts(line) { if fts.is_empty() { fts = m; } }
+            }
+            fails = num(&fs_s, 0);
+            if !fts.is_empty() {
+                let fts_n = num(&fts, 0);
+                if fts_n > 0 { fage = (now_unix() - fts_n).to_string(); }
+            }
+        }
+    }
+    let cred = cred_problem();
+    let mut level = "ok".to_string(); let mut title = String::new(); let mut detail = String::new();
+    if gate == "error" {
+        level = "down".into(); title = "无法确认内网阻断规则".into(); detail = "请先断开校园出口，再检查防火墙和依赖。".into();
+    } else if gate == "closed" && gate_reason.starts_with("认证") {
+        level = "down".into(); title = "校园网认证尚未确认，内网已暂停外发".into();
+        detail = format!("{}。可继续在局域网查看本页。", gate_reason);
+        if fails >= 1 && !fage.is_empty() && num(&fage, 0) < 1800 {
+            detail.push_str(&format!(" 最近记录连续登录失败 {} 次。", fails));
+        }
+    } else if gate == "closed" {
+        level = "down".into();
+        if gate_reason.contains("ua3f进程不在") {
+            title = "伪装层没在工作，内网已被主动切断".into();
+            detail = "UA3F 进程不在运行，内核不再把 TCP 送进伪装。闸门按 fail-closed 阻断内网到校园的转发，避免原始指纹外泄被封号。".into();
+        } else {
+            title = "伪装失效，内网已被主动切断".into();
+            let r = if gate_reason.is_empty() { "（未记录）" } else { gate_reason.as_str() };
+            detail = format!("闸门的五条证据没有全部成立：{}。同样是为了不让未伪装的流量出校园口。", r);
+        }
+    } else if net_state == "curfew" {
+        level = "down".into(); title = "已认证但外网不通（疑似隐蔽宵禁）".into();
+        let c = if code.is_empty() { "000".to_string() } else { code.clone() };
+        let a = if age.is_empty() { "?".to_string() } else { age.clone() };
+        detail = format!("门户仍在应答、登录可以成功，但外网探测连续没有回应（code={}，{} 秒前的结论）。学校可能只在特定时段放行认证服务器：这时重复登录没有用，脚本会继续探测，外网恢复后自动解除。白天长时间不恢复，再查校园网上游。", c, a);
+    } else if net_state == "offline" {
+        level = "down".into(); title = "校园网断线".into();
+        let c = if code.is_empty() { "000".to_string() } else { code.clone() };
+        let a = if age.is_empty() { "?".to_string() } else { age.clone() };
+        detail = format!("出口探测没有回应（code={}，{} 秒前的结论）。先查网线与端口。", c, a);
+    } else if net_state == "captive" {
+        level = "warn".into();
+        if fails >= 3 && !fage.is_empty() && num(&fage, 0) < 1800 {
+            title = "校园网未认证，登录连续失败".into();
+            let c = if code.is_empty() { "302".to_string() } else { code.clone() };
+            detail = format!("探测返回 {}，campus-drcom 已连续失败 {} 次（最近一次 {} 秒前）。先确认口令没被改、账号没被门户风控；口令里的换行/引号也会让表单发不出去（日志有 'refusing to build' 就是这种）。", c, fails, fage);
+        } else {
+            title = "校园网未认证（被门户拦截）".into();
+            let c = if code.is_empty() { "302".to_string() } else { code.clone() };
+            detail = format!("探测返回 {}。campus-drcom 正在按退避节奏重试登录，通常 1–2 分钟恢复。", c);
+        }
+    } else if guard == "curfew" {
+        level = "warn".into(); title = "已认证但外网不通（疑似隐蔽宵禁）".into();
+        detail = "出口看门狗已标记隐蔽宵禁：门户可达、外网连续探测失败。重登无用，脚本继续探测，恢复后自动解除。".into();
+    } else if guard == "degraded" {
+        level = "warn".into(); title = "校园出口连续探测失败（已标记降级）".into();
+        detail = "campus-guard 连续 3 次探测失败才打这个标记。认证许可单独判定，默认路由不变。".into();
+    }
+    let since: i64;
+    if level == "ok" {
+        let _ = fs::write(env_or("SINCE_FILE", "/tmp/monitor.bad_since"), "0\n");
+        since = 0;
+    } else {
+        let raw = read_opt(&env_or("SINCE_FILE", "/tmp/monitor.bad_since")).unwrap_or_default();
+        let mut v = num(raw.trim(), 0);
+        if v == 0 { v = now_unix(); let _ = fs::write(env_or("SINCE_FILE", "/tmp/monitor.bad_since"), format!("{}\n", v)); }
+        since = v;
+    }
+    format!("{{\"level\":\"{}\",\"title\":\"{}\",\"detail\":\"{}\",\"net\":\"{}\",\"code\":\"{}\",\"gate\":\"{}\",\"gate_reason\":\"{}\",\"guard\":\"{}\",\"cred\":\"{}\",\"since\":{}}}",
+        level, jesc(&title), jesc(&detail), net_state, code, gate, jesc(&gate_reason), guard, jesc(&cred), since)
+}
+
+pub fn cgi_monitor() -> i32 {
+    print!("Content-Type: application/json\r\nCache-Control: no-store\r\n\r\n");
+    let p = env_or("MONITOR_OUT", "/tmp/monitor.json");
+    match fs::read_to_string(&p) {
+        Ok(s) if !s.is_empty() => print!("{}", s),
+        _ => print!("{{\"err\":\"collector not running\"}}\n"),
+    }
+    0
+}
+
+fn uptime_float() -> Option<f64> {
+    read_trim("/proc/uptime").ok()?.split_whitespace().next()?.parse::<f64>().ok()
+}
+
+pub fn jump() -> i32 {
+    let method = env::var("REQUEST_METHOD").unwrap_or_default();
+    if method != "GET" && method != "HEAD" {
+        print!("Status: 405 Method Not Allowed\r\nAllow: GET, HEAD\r\n\r\n");
+        return 0;
+    }
+    let server_addr = env::var("SERVER_ADDR").unwrap_or_default();
+    if server_addr.is_empty() || !server_addr.bytes().all(|c| c.is_ascii_digit() || c == b'.') { return 1; }
+    let mon = env_or("MONITOR_OUT", "/tmp/monitor.json");
+    let mut ok = false;
+    if !exists("/tmp/monitor-stopped") && non_empty_file("/www/monitor/index.html")
+        && is_executable("/www/cgi-bin/monitor") && non_empty_file(&mon) {
+        if let Some(nowf) = uptime_float() {
+            if let Ok(data) = fs::read_to_string(&mon) {
+                let line = data.split('\n').next().unwrap_or("");
+                if line.starts_with('{') {
+                    if let Some(pos) = line.find("\"up\":") {
+                        let rest = &line[pos + 5..];
+                        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+                        if let Ok(up) = digits.parse::<f64>() {
+                            let age = nowf as i64 - up as i64;
+                            ok = age >= -1 && age <= 10;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !ok {
+        print!("Status: 503 Service Unavailable\r\nCache-Control: no-store\r\n\r\n");
+        return 0;
+    }
+    print!("Status: 302 Found\r\nLocation: http://{}/monitor/\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nContent-Length: 0\r\n\r\n", server_addr);
+    0
+}
+
+struct Collector { out: String, tmp: String, lan_if: String, wan_if: String, share: String, dev: String,
+    phys_if: String, r24_if: String, r5_if: String, pin: String, nap: u64,
+    cnt: u64, disk: String, sharej: String, emmc: String, health: String,
+    p_total: f64, p_idle: f64, p_now: f64, p_wr: f64, p_wt: f64, p_lr: f64, p_lt: f64,
+    p_dr: f64, p_dw: f64, p_pr: f64, p_pt: f64, p24r: f64, p24t: f64, p5r: f64, p5t: f64,
+    s_rx: f64, s_tx: f64 }
+
+impl Collector {
+    fn new() -> Self {
+        Collector { out: env_or("MONITOR_OUT", "/tmp/monitor.json"), tmp: "/tmp/monitor.json.tmp".into(),
+            lan_if: env_or("LAN_IF", "br-lan"), wan_if: env_or("WAN_IF", "br-campus"), share: env_or("SHARE_DIR", "/mnt/disk"),
+            dev: env_or("DEV", "mmcblk0"), phys_if: env_or("PHYS_IF", "eth0"), r24_if: env_or("R24_IF", "ra0"),
+            r5_if: env_or("R5_IF", "rax0"), pin: env_or("PIN_STATUS", "/tmp/edge-dns.status"),
+            nap: 1, cnt: 0,
+            disk: "{\"root\":{\"used\":0,\"total\":1,\"pct\":0},\"tmp\":{\"used\":0,\"total\":1,\"pct\":0}}".into(),
+            sharej: "{\"used\":0,\"total\":1,\"avail\":0,\"pct\":0}".into(),
+            emmc: "{\"life\":\"-\",\"eol\":\"-\"}".into(), health: health_json(),
+            p_total: 0.0, p_idle: 0.0, p_now: 0.0, p_wr: 0.0, p_wt: 0.0, p_lr: 0.0, p_lt: 0.0,
+            p_dr: 0.0, p_dw: 0.0, p_pr: 0.0, p_pt: 0.0, p24r: 0.0, p24t: 0.0, p5r: 0.0, p5t: 0.0,
+            s_rx: 0.0, s_tx: 0.0 }
+    }
+    fn df_used_total(path: &str) -> Option<(f64, f64, f64)> {
+        let (out, ok) = run_stdout("df", &["-k", path]);
+        if !ok { return None; }
+        let lines: Vec<&str> = out.lines().collect();
+        if lines.len() < 2 { return None; }
+        let f: Vec<&str> = lines[1].split_whitespace().collect();
+        if f.len() < 4 { return None; }
+        Some((f[2].parse().ok()?, f[1].parse().ok()?, f[3].parse().ok()?))
+    }
+    fn refresh_slow(&mut self) {
+        let (dev, _) = default_route();
+        if !dev.is_empty() { self.wan_if = dev; }
+        let pct = |u: f64, t: f64| if t > 0.0 { 100.0 * u / t } else { 0.0 };
+        let (ru, rt) = Self::df_used_total("/").map(|(u,t,_)| (u,t)).unwrap_or((0.0,1.0));
+        let (tu, tt) = Self::df_used_total("/tmp").map(|(u,t,_)| (u,t)).unwrap_or((0.0,1.0));
+        self.disk = format!("{{\"root\":{{\"used\":{:.0},\"total\":{:.0},\"pct\":{:.1}}},\"tmp\":{{\"used\":{:.0},\"total\":{:.0},\"pct\":{:.1}}}}}", ru, rt, pct(ru,rt), tu, tt, pct(tu,tt));
+        if let Some((su, st, sa)) = Self::df_used_total(&self.share) {
+            self.sharej = format!("{{\"used\":{:.0},\"total\":{:.0},\"avail\":{:.0},\"pct\":{:.1}}}", su, st, sa, pct(su, st));
+        }
+        let base = format!("/sys/block/{}/device", self.dev);
+        if let Ok(life) = read_trim(&format!("{}/life_time", base)) {
+            let eol = read_trim(&format!("{}/pre_eol_info", base)).unwrap_or_default();
+            self.emmc = format!("{{\"life\":\"{}\",\"eol\":\"{}\"}}", life, eol);
+        }
+        let _ = netstate::state(-1);
+        let h = health_json(); if !h.is_empty() { self.health = h; }
+    }
+    fn pin_list(&self) -> String {
+        let p = if non_empty_file(&self.pin) { self.pin.clone() } else if non_empty_file("/tmp/dns-pin.status") { "/tmp/dns-pin.status".into() } else { return String::new(); };
+        let Ok(data) = fs::read_to_string(p) else { return String::new(); };
+        data.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(",")
+    }
+    fn step(&mut self) -> String {
+        if self.cnt % 10 == 0 { self.refresh_slow(); }
+        let nowf = uptime_float().unwrap_or_else(|| read_trim("/proc/uptime").ok().and_then(|s| s.split_whitespace().next().and_then(|x| x.parse().ok())).unwrap_or(0.0));
+        let mut total = 0.0; let mut idle = 0.0;
+        if let Ok(data) = read_trim("/proc/stat") {
+            let f: Vec<&str> = data.split_whitespace().collect();
+            if f.len() >= 9 && f[0] == "cpu" {
+                for i in 1..=8 { total += f[i].parse::<f64>().unwrap_or(0.0); }
+                idle = f[4].parse::<f64>().unwrap_or(0.0) + f[5].parse::<f64>().unwrap_or(0.0);
+            }
+        }
+        let mut wr=0.0; let mut wt=0.0; let mut lr=0.0; let mut lt=0.0; let mut pr=0.0; let mut pt=0.0; let mut ar=0.0; let mut at=0.0; let mut br=0.0; let mut bt=0.0;
+        if let Ok(data) = fs::read_to_string("/proc/net/dev") {
+            for line in data.lines() {
+                if let Some(idx) = line.find(':') {
+                    let name = line[..idx].trim();
+                    let f: Vec<&str> = line[idx+1..].split_whitespace().collect();
+                    if f.len() < 10 { continue; }
+                    let rx: f64 = f[0].parse().unwrap_or(0.0); let tx: f64 = f[8].parse().unwrap_or(0.0);
+                    if name == self.wan_if { wr=rx; wt=tx; } else if name == self.lan_if { lr=rx; lt=tx; }
+                    else if name == self.phys_if { pr=rx; pt=tx; } else if name == self.r24_if { ar=rx; at=tx; }
+                    else if name == self.r5_if { br=rx; bt=tx; }
+                }
+            }
+        }
+        let (mut drd, mut dwr) = (0.0, 0.0);
+        if let Ok(data) = read_trim(&format!("/sys/block/{}/stat", self.dev)) {
+            let f: Vec<&str> = data.split_whitespace().collect();
+            if f.len() >= 7 { drd = f[2].parse::<f64>().unwrap_or(0.0) * 512.0; dwr = f[6].parse::<f64>().unwrap_or(0.0) * 512.0; }
+        }
+        let (mut mt, mut ma) = (0.0, 0.0);
+        if let Ok(data) = fs::read_to_string("/proc/meminfo") {
+            for line in data.lines() {
+                let f: Vec<&str> = line.split_whitespace().collect();
+                if f.len() < 2 { continue; }
+                if line.starts_with("MemTotal:") { mt = f[1].parse().unwrap_or(0.0); }
+                if line.starts_with("MemAvailable:") { ma = f[1].parse().unwrap_or(0.0); }
+                if mt != 0.0 && ma != 0.0 { break; }
+            }
+        }
+        let temp = read_trim("/sys/class/thermal/thermal_zone0/temp").ok().and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0) / 1000.0;
+        let conn = read_trim("/proc/sys/net/netfilter/nf_conntrack_count").ok().and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
+        let cmax = read_trim("/proc/sys/net/netfilter/nf_conntrack_max").ok().and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
+        let mut lav = vec!["0".to_string(),"0".into(),"0".into()];
+        if let Ok(data) = read_trim("/proc/loadavg") {
+            let f: Vec<String> = data.split_whitespace().map(|s| s.to_string()).collect();
+            if f.len() >= 3 { lav = f[..3].to_vec(); }
+        }
+        let mut dt = nowf - self.p_now;
+        if dt <= 0.0 || dt > 60.0 { dt = 1.0; }
+        let rate = |cur: f64, prev: f64| if cur < prev { 0.0 } else { (cur - prev) / dt };
+        let dtotal = total - self.p_total; let didle = idle - self.p_idle;
+        let usage = if dtotal > 0.0 { 100.0 * (dtotal - didle) / dtotal } else { 0.0 };
+        let rx = rate(wr, self.p_wr); let tx = rate(wt, self.p_wt);
+        let lrx = rate(lr, self.p_lr); let ltx = rate(lt, self.p_lt);
+        let prx = rate(pr, self.p_pr); let ptx = rate(pt, self.p_pt);
+        let arx = rate(ar, self.p24r); let atx = rate(at, self.p24t);
+        let brx = rate(br, self.p5r); let btx = rate(bt, self.p5t);
+        let dir = rate(drd, self.p_dr); let diw = rate(dwr, self.p_dw);
+        let used = mt - ma;
+        self.s_rx = (self.s_rx + rx * dt).trunc(); self.s_tx = (self.s_tx + tx * dt).trunc();
+        let plist = self.pin_list();
+        let out = format!("{{\"t\":{},\"up\":{:.0},\"cpu\":{{\"usage\":{:.1},\"temp\":{:.1},\"load\":[{},{},{}]}},\"mem\":{{\"total\":{:.0},\"avail\":{:.0},\"used\":{:.0},\"pct\":{:.1}}},\"disk\":{},\"share\":{},\"net\":{{\"wan\":{{\"rx\":{:.0},\"tx\":{:.0},\"rx_total\":{:.0},\"tx_total\":{:.0}}},\"lan\":{{\"rx\":{:.0},\"tx\":{:.0},\"rx_total\":{:.0},\"tx_total\":{:.0}}},\"s_rx\":{:.0},\"s_tx\":{:.0}}},\"phys\":{{\"rx\":{:.0},\"tx\":{:.0}}},\"wifi\":{{\"r24\":{{\"rx\":{:.0},\"tx\":{:.0}}},\"r5\":{{\"rx\":{:.0},\"tx\":{:.0}}}}},\"conn\":{{\"n\":{:.0},\"max\":{:.0}}},\"dio\":{{\"r\":{:.0},\"w\":{:.0},\"r_total\":{:.0},\"w_total\":{:.0}}},\"emmc\":{},\"pin\":[{}],\"health\":{}}}",
+            now_unix(), nowf, usage, temp, lav[0], lav[1], lav[2], mt, ma, used, if mt > 0.0 { 100.0 * used / mt } else { 0.0 },
+            self.disk, self.sharej, rx, tx, wr, wt, lrx, ltx, lr, lt, self.s_rx, self.s_tx, prx, ptx, arx, atx, brx, btx,
+            conn, cmax, dir, diw, drd, dwr, self.emmc, plist, self.health);
+        let _ = write_atomic(&self.out, &format!("{}\n", out), 0o644);
+        // 同步一份到 /tmp/monitor.json.tmp 的兼容路径已由 rename 处理
+        let _ = &self.tmp;
+        self.p_total = total; self.p_idle = idle; self.p_now = nowf;
+        self.p_wr = wr; self.p_wt = wt; self.p_lr = lr; self.p_lt = lt; self.p_dr = drd; self.p_dw = dwr;
+        self.p_pr = pr; self.p_pt = pt; self.p24r = ar; self.p24t = at; self.p5r = br; self.p5t = bt; self.cnt += 1;
+        out
+    }
+    fn run(&mut self) -> i32 {
+        loop { let _ = self.step(); thread::sleep(Duration::from_secs(self.nap)); }
+    }
+}
+
+pub fn monitor_daemon() -> i32 { Collector::new().run() }
