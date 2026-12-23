@@ -930,11 +930,11 @@ EDNS_DRY=1 /usr/libexec/edge-dns.sh                    # 干跑：落点前移�
 2. `/etc/init.d/dnsmasq reload` 在配置未变时**不重读** `addn-hosts`；只有 `kill -HUP $(pidof dnsmasq)` 有效。
 3. 新加入的域名可能被 dnsmasq 旧缓存压住，HUP 也改不动 → 校验失败必须 `restart` 兜底，否则会出现"配置文件对、客户端拿到旧值"。
 4. 开了 UA3F 时本机所有 TCP 都被它终结，`%{time_connect}` 只有 1–2 ms（到路由器的距离），**不能用它判断目标可达**；探针必须带 `--resolve` 发完整 HTTPS。
-5. **探针必须小**：`GET 首页` / `manifest.json` 在被限速的线路上（实测 40–50 KB/s）会在超时内跑不完，被误判成"不可达"，于是每轮重钉一次 + 一次 dnsmasq HUP，形成抖动。`probe()` 是**先 HEAD、失败再 GET 前 1 KB**，只判可达性不看状态码；超时用 `EDNS_PROBE_TIMEOUT`（默认 8 s）调。同一 IP 实测：`HEAD /robots.txt` 0.18 s，`GET /manifest.json` 6 s 超时。
+5. **探针必须小**：`GET 首页` / `manifest.json` 在被限速的线路上（实测 40–50 KB/s）会在超时内跑不完，被误判成"不可达"，于是每轮重钉一次 + 一次 dnsmasq HUP，形成抖动。探针只看 curl 返回码（rc=0 即算通，不看 HTTP 状态码）：新地址与无超时记录的地址先 HEAD、失败再 GET 前 1 KB；评分表里有超时记录的地址跳过 HEAD、只做 GET 前 1 KB。超时用 `EDNS_PROBE_TIMEOUT`（默认 8 s）调。同一 IP 实测：`HEAD /robots.txt` 0.18 s，`GET /manifest.json` 6 s 超时。
 
 **选路与池**：每个地址按「延迟 30% + 速度 70%」打分择优；hosts 写当前钉住 IP + 近期验证过的候选（多 A，默认 3600 s 内成功过的才下发）。池默认 4–16（`EDNS_POOL_MIN` / `EDNS_POOL_MAX`）；连续 3 轮全不通才解绑 + 退避 600 秒（`EDNS_FAIL_ROUNDS` / `EDNS_BACKOFF`），前两轮保持钉住旧地址不动，面板显示「异常」。DoH 默认双源，池 ≤ `EDNS_POOL_MULTI_MAX` 时随机顺序用腾讯 `doh.pub` 与阿里 `dns.alidns.com/resolve`，探到可用即短路。完整规则与池裁剪见 `reference/edge-dns.md` §3–§4。
 
-**节拍**：cron 每分钟唤醒，每域名独立自适应 60–300 s（初始 120，稳定 +60，切换 −60，全不通压到 60）；批量探测之间用 `/dev/urandom` 真随机冷却 3–7 秒；夜间静默默认关，需要时设 `EDNS_NIGHT_QUIET=00-07`（状态标 `silent`）。锁超过 10 分钟视为残留自动清理。
+**节拍**：cron 每分钟唤醒，每域名独立自适应 60–300 s（初始 120，稳定 +60，切换 −60，全不通压到 60）；批量探测之间用 `/dev/urandom` 真随机冷却 3–7 秒，冷却在派发一批前由父线程串行等待。可达性探测按池大小分档并发：小池（≤11）最多 3 路、当前钉住地址串行，大池（>11）每批 4–6 路随机并发；并发批只做首探，二次确认由父线程按池顺序串行完成；测速始终串行。细节见 `reference/edge-dns.md` §8.7–§8.8。夜间静默默认关，需要时设 `EDNS_NIGHT_QUIET=00-07`（状态标 `silent`）。锁超过 10 分钟视为残留自动清理。
 
 **面板联动**：脚本每轮写 `$EDNS_STATUS`（默认 `/tmp/edge-dns.status`，每行一个 JSON），监控面板直接读它，只显示状态：
 
