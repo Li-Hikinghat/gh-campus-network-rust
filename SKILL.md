@@ -3,12 +3,12 @@ name: campus-network
 description: 在 OpenWrt/ImmortalWrt 上为校园网做自动认证与防共享检测（Dr.COM webauth + UA3F）。当用户提到校园网认证、Dr.COM 认证、UA3F 崩溃、路由器认证后断网、内网设备能打开 1.1.1.1:8888 门户页 / 被人抢认证、或路由器自己有网而所有客户端上不了网（伪装闸门 fail-closed 关闸）时使用。
 ---
 
-> **Rust 版说明**：本仓库是 `gh-campus-network` 的 Rust 版。全部功能用 Rust（std-only）重写为单二进制 `campusnet`，源码位于 `src/`，通过 `Cargo.toml` 与 `scripts/build-router.sh` 构建；除此之外，本说明文档正文与 sh 版仓库保持一致。
+> **Rust 版说明**：本仓库是 `gh-campus-network` 的 Rust 版。全部功能用 Rust（std-only）重写为单二进制 `campusnet`，源码位于 `src/`，通过 `Cargo.toml` 与 `scripts/build-router.sh` 构建。部署时先上传二进制并运行 `campusnet install`：它会把二进制装到 `/usr/bin/campusnet`，生成 `/usr/libexec/*.sh` 兼容包装、`/etc/init.d/*` 服务脚本与 `/etc/*.dsh` 钩子；下文命令行沿用这些兼容路径（等价于 `campusnet <子命令>`）。
 
 # 校园网自动认证（OpenWrt）
 
 本 skill 是**可执行手册**：面向一台已能 SSH 的 OpenWrt/ImmortalWrt 路由器，把校园网的 Dr.COM 认证、UA3F 反检测一次性配好。
-部署命令、验证、回滚与路由器操作纪律全在这里；仓库提交纪律见 `AGENTS.md`；`README.md` 只讲原理、实测结论与踩坑记录；脚本在 `scripts/`。
+部署命令、验证、回滚与路由器操作纪律全在这里；仓库提交纪律见 `AGENTS.md`；`README.md` 只讲原理、实测结论与踩坑记录；源码在 `src/`，示例配置在 `scripts/`。
 
 ## 操作纪律（先读：违反一次就可能让人当场断网）
 
@@ -126,7 +126,7 @@ swconfig dev switch0 show | grep -A2 '^Port 0:'
 
 若 `opkg update` 失败（大概率，官方已删 21.02-SNAPSHOT 源），**不要重试**：所有包走本地 sideload。
 
-若检查没问题，向用户索要路由器地址，root账户密码；同时让用户想好WIFI名字与密码，并检查这两个密码是否大于6位且大于两种字符，若不满足，则提醒用户使用skill配套 local-toolbox.html 进行生成
+若检查没问题，向用户索要路由器地址，root账户密码；同时让用户想好WIFI名字与密码，并检查这两个密码是否大于6位且大于两种字符，若不满足，则提醒用户使用skill配套 `assets/local-toolbox.html`（在浏览器直接打开）进行生成
 
 ## 第 1 步：确认门户参数（不要抄，要抓）
 
@@ -195,18 +195,17 @@ uci commit wan-probe
 
 ## 第 3 步：装认证保活
 
-```sh
-mkdir -p /usr/libexec
-cp scripts/wan-probe.sh scripts/urandom.sh scripts/net-state.sh scripts/net-lib.sh scripts/lan-gate.sh /usr/libexec/ || exit 1
-chmod 755 /usr/libexec/wan-probe.sh /usr/libexec/urandom.sh /usr/libexec/net-state.sh /usr/libexec/net-lib.sh /usr/libexec/lan-gate.sh || exit 1
-# 手动部署时先完成第 6.5 步的阻断规则，再启动认证、接入校园口或变更默认路由。
-cp scripts/campus-drcom.sh /usr/libexec/campus-drcom.sh
-cp scripts/campus-drcom.init /etc/init.d/campus-drcom
-chmod 755 /usr/libexec/campus-drcom.sh /etc/init.d/campus-drcom
+Rust 版用安装器一次完成二进制安装、兼容包装与 init 服务生成、LAN 阻断、认证配置和门户屏蔽：
 
-touch /etc/config/campus-drcom && chmod 600 /etc/config/campus-drcom
-uci set campus-drcom.main=settings
-uci set campus-drcom.main.enabled='1'
+```sh
+scp bin/campusnet-aarch64_cortex-a53 root@<路由器>:/tmp/campusnet
+ssh root@<路由器> 'chmod +x /tmp/campusnet && /tmp/campusnet install <账号> <密码> --vlan <楼栋VLAN>'
+# 可选参数：--switch（试切默认出口）、--iface eth0.2、--acname hhxy、--portal http://1.1.1.1:8888
+```
+
+安装器会把二进制装到 `/usr/bin/campusnet`，写入 `/etc/config/campus-drcom`（0600，`enabled` / `iface` / `portal` / `acip` / `acname` / `vlan` / `user` / `password`），生成 `/usr/libexec/campus-drcom.sh`、`/etc/init.d/campus-drcom` 等兼容文件并启动服务。只改认证参数时，等价的 UCI 写法如下（改完 `/etc/init.d/campus-drcom restart`）：
+
+```sh
 uci set campus-drcom.main.iface='eth0.2'
 uci set campus-drcom.main.portal='http://1.1.1.1:8888'
 uci set campus-drcom.main.acip='1.1.1.1'
@@ -216,7 +215,6 @@ uci set campus-drcom.main.user='<账号>'
 uci set campus-drcom.main.password='<密码>'
 uci commit campus-drcom
 
-/etc/init.d/campus-drcom enable && /etc/init.d/campus-drcom start
 logread | grep campus-drcom        # 期望 "authenticated OK (probe 204)"
 ```
 
@@ -257,7 +255,7 @@ uci set firewall.block_portal_lan.target='REJECT'
 uci set firewall.block_portal_lan.enabled='1'
 
 # ★ 必须：UA3F 在 mangle PREROUTING 把全部 TCP 转去 :1080，包到不了 FORWARD
-cp scripts/portal-block.dsh /etc/portal-block.dsh && chmod 755 /etc/portal-block.dsh
+# /etc/portal-block.dsh 由 campusnet install 生成，无需拷贝
 uci set firewall.portal_block=include
 uci set firewall.portal_block.type='script'
 uci set firewall.portal_block.path='/etc/portal-block.dsh'
@@ -271,13 +269,12 @@ uci commit firewall && /etc/init.d/firewall reload
 
 ## 第 4 步：单出口看门狗（顺序强制）
 
-> **2026-12-23 起四个看门狗脚本合并为一个文件**：`scripts/net-guardian.sh`，第一个参数选角色——`guard`（出口看门狗，原 `campus-guard.sh`）、`gate`（伪装闸门，原 `disguise-gate.sh`）、`box`（断网黑匣子，原 `wb-blackbox.sh`）、`check`（进程看门狗，原 `probe-watchdog.sh`）。公共函数（设备名、网关、IPv4、心跳、真随机区间、探测兜底）抽到 `scripts/net-lib.sh`，各脚本 `source` 它（`campus-drcom.sh`、`diag-log.sh`、`net-state.sh`、`edge-dns.sh` 也改用它）。四个服务名相应改为 `guardian-guard` / `guardian-gate` / `guardian-box` / `guardian-check`，配置、心跳、状态、锁文件与日志 tag 统一换成 `guardian-*` 前缀。入口仍是四个独立的 init.d 服务，开机顺序与独立重启保持不变（看门狗重启不会连带关闸、断内网）。用 `scripts/install.sh` 升级会自动停用旧服务、迁移配置与归档并清理旧文件。
+> **2026-12-23 起四个看门狗合并为一个子命令**：`campusnet net-guardian`（源码 `src/guard.rs` / `src/disguise.rs` / `src/blackbox.rs` / `src/watchdog.rs`，兼容包装 `/usr/libexec/net-guardian.sh`），第一个参数选角色——`guard`（出口看门狗，原 `campus-guard.sh`）、`gate`（伪装闸门，原 `disguise-gate.sh`）、`box`（断网黑匣子，原 `wb-blackbox.sh`）、`check`（进程看门狗，原 `probe-watchdog.sh`）。公共函数（设备名、网关、IPv4、心跳、真随机区间、探测兜底）Rust 版已编入 `src/util.rs`。四个服务名相应改为 `guardian-guard` / `guardian-gate` / `guardian-box` / `guardian-check`，配置、心跳、状态、锁文件与日志 tag 统一换成 `guardian-*` 前缀。入口仍是四个独立的 init.d 服务，开机顺序与独立重启保持不变（看门狗重启不会连带关闸、断内网）。用 `campusnet install` 升级会自动停用旧服务、迁移配置与归档并清理旧文件。
 
-使用 `scripts/install.sh` 时，新建接口默认设置 `defaultroute=0`，已有接口保留原配置。传入 `--switch` 才会试切并验证出口。以下为手动部署示例，请按实际设备调整接口名，已有桥接配置时保留原设备。
+使用 `campusnet install` 时，新建接口默认设置 `defaultroute=0`，已有接口保留原配置。传入 `--switch` 才会试切并验证出口（失败会恢复原 `metric` 与 `defaultroute`）。以下为手动调整示例，请按实际设备调整接口名，已有桥接配置时保留原设备。
 
 ```sh
-cp scripts/guardian-guard.init /etc/init.d/guardian-guard
-chmod 755 /etc/init.d/guardian-guard
+# /etc/init.d/guardian-guard 由 campusnet install 生成，无需拷贝
 /etc/init.d/guardian-guard enable && /etc/init.d/guardian-guard start   # ★ 先看门狗
 
 uci set network.campus=interface
@@ -315,7 +312,7 @@ curl -s -o /dev/null -w '%{http_code}\n' https://www.baidu.com   # 200
 
 真断了怎么办：查物理链路和 DHCP 租约（`ip -4 addr show br-campus`、`ip route show default`），链路回来后 netifd 自己会把默认路由放回去，脚本下一轮就记 `RECOVERED`。**不要**手工 `ip route add default` 硬顶——那是临时遮住症状。
 
-**四个守护角色共用一次探测**（`scripts/wan-probe.sh`，经 `net-lib.sh` 的 `net_probe_force_code` / `net_probe_shared_code` 调用）。`net-guardian.sh guard`(12–28s 随机)、`diag-log`(30±10s 随机)、`net-guardian.sh box`(60s)、`campus-drcom`(60s) 原本是四个独立脚本、各探一次同一个 `generate_204`，合计 420 次/小时，而结果本来就该是同一个。现在把"探"和"用"拆开：
+**四个守护角色共用一次探测**（Rust 版 `campusnet wan-probe`，实现在 `src/netstate.rs`，由 `netstate` 模块内部调用）。`net-guardian guard`(12–28s 随机)、`diag-log`(30±10s 随机)、`net-guardian box`(60s)、`campus-drcom`(60s) 原本是四个独立脚本、各探一次同一个 `generate_204`，合计 420 次/小时，而结果本来就该是同一个。现在把"探"和"用"拆开：
 
 | 角色 | 谁                                        | 调用                            | 行为                                                |
 | ---- | ----------------------------------------- | ------------------------------- | --------------------------------------------------- |
@@ -332,7 +329,7 @@ curl -s -o /dev/null -w '%{http_code}\n' https://www.baidu.com   # 200
   - 其余场景和 guard 探的是同一个 URL、同一条默认路由，一轮之内的结果就是同一件事
 - 判定共享是否真生效：看缓存时间戳的步进是否都落在 guard 的随机区间里（12–28 s）。**出现 5–10 s 的密集段**说明 guard 正在连续失败重试；步进变成固定 20/40/60 的整齐交替，则说明某个读方也在写
 
-**"有网 / 没网"的判定收在一个文件里**（`scripts/net-state.sh`，2026-12-13 新增）。上面统一了"探一次"，但"码 → 结论"原先还是各写各的，历史上真出过两次事故：`netguard` 把 302 当断网去回滚拓扑、看门狗把"探针坏了"当"网断了"摘路由。现在把结论也收成一处，五个状态：
+**"有网 / 没网"的判定收在一个模块里**（`campusnet net-state`，实现在 `src/netstate.rs`，2026-12-13 新增）。上面统一了"探一次"，但"码 → 结论"原先还是各写各的，历史上真出过两次事故：`netguard` 把 302 当断网去回滚拓扑、看门狗把"探针坏了"当"网断了"摘路由。现在把结论也收成一处，五个状态：
 
 | 状态      | 触发                                        | 含义                         | 谁能拿它做判断         |
 | --------- | ------------------------------------------- | ---------------------------- | ---------------------- |
@@ -343,20 +340,16 @@ curl -s -o /dev/null -w '%{http_code}\n' https://www.baidu.com   # 200
 | `unknown` | 探测库缺失、无探测地址                      | 判不了                       | **什么推断都不要做**   |
 
 ```sh
-/usr/libexec/net-state.sh -g        # online / captive / curfew / offline / unknown（退 0/2/4/1/3）
-/usr/libexec/net-state.sh -j        # {"state":"online","code":"204","age":"3","source":"cache"}
+campusnet net-state -g               # online / captive / curfew / offline / unknown（退 0/2/4/1/3）
+campusnet net-state -j               # {"state":"online","code":"204","age":"3","source":"cache"}
+campusnet net-state -w online -t 120 # 等到 online，超时退 124
 ```
 
-```sh
-. /usr/libexec/net-state.sh
-net_state                                # 刷新；之后读 $NET_STATE / $NET_CODE / $NET_SOURCE
-net_is_online && do_it                   # 只认 online
-net_wait online 120 || echo "还没网"      # 等，超时 124
-```
+Rust 版没有可 `source` 的 shell 函数库：`/usr/libexec/net-state.sh` 兼容包装内部是 `exec /usr/bin/campusnet net-state`，`. /usr/libexec/net-state.sh` 不会定义任何函数。脚本里请改用命令行（`/usr/libexec/net-state.sh -g >/dev/null || …`，或直接用 `-w online`）。
 
-- **不要自己 `curl generate_204`**：多一个探测器就多一份"探针坏了"，而且会和 `net-guardian.sh guard` 的结论打架——打架时没法判断谁对。
+- **不要自己 `curl generate_204`**：多一个探测器就多一份"探针坏了"，而且会和 `net-guardian guard` 的结论打架——打架时没法判断谁对。
 - 判据顺序是"先便宜后贵"：无默认路由直接判 → 缓存 ≤40s 直接用 → 过期才自己探（原子写回缓存）。
-- `unknown` 不触发任何动作。它持续出现说明 UCI 探测地址或 `wan-probe.sh` 坏了，要单独修，别让下游各自兜底。
+- `unknown` 不触发任何动作。它持续出现说明 UCI 探测地址缺失或探测失败，要单独修，别让下游各自兜底。
 - 完整契约（五态理由、变量表、新增模块写法、已知边界）见 `reference/net-state.md`。
 - **节拍为什么要随机**、以及一台真实小米设备实测下来"根本不做周期探测"的证据，见 `reference/probe-cadence.md`。
 - 已接入的模块：`edge-dns.sh`（非 `online` 直接跳过本轮，状态标 `offline`，面板保持显示「无网」）。
@@ -397,8 +390,7 @@ net_wait online 120 || echo "还没网"      # 等，超时 124
 `respawn 3600 5 5` 里的 `retry 5` 是**故意留的刹车**：一个 `while :` 循环真崩了会立刻反复崩，改成 `retry 0` 就变成每秒一次无限重启，烧 CPU 刷日志。所以 procd 负责止血，看门狗负责兜底：
 
 ```sh
-cp scripts/guardian-check.init /etc/init.d/guardian-check
-chmod 755 /etc/init.d/guardian-check
+# /etc/init.d/guardian-check 由 campusnet install 生成，无需拷贝
 ( crontab -l 2>/dev/null | grep -vE 'probe-watchdog\.sh|disguise-gate\.sh|net-guardian\.sh'
   echo '*/5 * * * * /usr/libexec/net-guardian.sh check' ) | crontab -
 /etc/init.d/guardian-check enable          # 开机 75s 补一轮（cron 要等开机后 0–5 分钟）
@@ -421,8 +413,7 @@ sh /usr/libexec/net-guardian.sh check --check   # 只读检查；-v 会实际执
 **看门狗只解决"现在能不能上网"，不解决"昨晚为什么断"。** 装个黑匣子：
 
 ```sh
-cp scripts/guardian-box.init /etc/init.d/guardian-box
-chmod 755 /etc/init.d/guardian-box
+# /etc/init.d/guardian-box 由 campusnet install 生成，无需拷贝
 /etc/init.d/guardian-box enable && /etc/init.d/guardian-box start
 ```
 
@@ -485,7 +476,7 @@ uci commit ua3f && /etc/init.d/ua3f restart
 验证：`logread | grep "Rewrite User-Agent"`；`iptables -t mangle -S UA3F | tail` 应见 TPROXY → :1080。
 UA3F 停止时会自己清规则（29 条），不会留下指向死端口的断网隐患。
 
-对于UA，不推荐填成FFF，建议用户去skill配套 local-toolbox.html 脚本或 https://useragent.buyaocha.com/ 查询自己的真实UA，再填写。
+对于UA，不推荐填成FFF，建议用户去skill配套 `assets/local-toolbox.html` 脚本或 https://useragent.buyaocha.com/ 查询自己的真实UA，再填写。
 
 **日志级别要设成 `ERROR`，不要用 `WARN`（2026-12 实测教训）。** UA3F 在 `WARN` 下会把**每一条**连接失败都写一行（`msg=base.Connect ... dial tcp x.x.x.x:443: connect: connection timed out`）。校园网侧本来就有一堆目标不可达，实测 27.5 小时积累了 **2.8 万行**，占 logd 8MB 环形缓冲的 **77.7%**——缓冲只够留 27.5 小时，真正要看的那一行（登录失败、`DEGRADED`、`RECOVERED`）半小时内就被冲掉，黑匣子抓的 `syslog.tail(3000 行)` 里同样是 78% 噪声。
 
@@ -520,7 +511,7 @@ uci commit ua3f && /etc/init.d/ua3f restart     # 需要重启 UA3F，会断几�
 ```sh
 echo 'net.ipv4.tcp_timestamps = 0' >> /etc/sysctl.conf   # UA3F 终结全部 TCP，出站即无 TS
 sysctl -w net.ipv4.tcp_timestamps=0
-cp scripts/firewall.dsh /etc/firewall.dsh && chmod 755 /etc/firewall.dsh
+# /etc/firewall.dsh 由 campusnet install 生成，无需拷贝
 uci set firewall.dsh_include=include; uci set firewall.dsh_include.type='script'
 uci set firewall.dsh_include.path='/etc/firewall.dsh'; uci set firewall.dsh_include.reload='1'
 uci commit firewall && /etc/init.d/firewall reload
@@ -531,17 +522,13 @@ IPID 无法改写（内核无 `xt_IPID`/`NET_ACT_PEDIT`），实测每条流随�
 
 ## 第 6.5 步：伪装闸门（UA3F 失效就断网，别让原始指纹出门）
 
-主安装脚本在变更网络之前先阻断 LAN。手动部署请在第 3 步复制探测库后先完成本节，升级时同步更新认证服务、看门狗和闸门。保留有线管理通道。无论是否传入 `--switch`，只要校园口没有成为默认出口，路由型 LAN 就无法出网。
+安装器在变更网络之前先阻断 LAN，并生成本节需要的 `/etc/init.d/guardian-gate`、`/etc/guardian-gate.dsh` 与 `/usr/libexec/monitor-jump/jump`；升级时用 `campusnet install` 即可。保留有线管理通道。无论是否传入 `--switch`，只要校园口没有成为默认出口，路由型 LAN 就无法出网。
 
 仅支持单个 `lan` 接口的主 IPv4 网段和 `fw3`。需要 `ipset` 的 `hash:net` 超时支持，以及 `iptables` 的 `raw`、`addrtype`、`set` 和 `comment` 模块。系统启用 IPv6 时还需要 `ip6tables`。安装前确认没有绕过防火墙的流量分载或 HNAT。脚本检测到已启用的分载配置或 HNAT 开关会中止，但检测范围不覆盖所有厂商固件。
 
 ```sh
-mkdir -p /usr/libexec/monitor-jump
-cp scripts/monitor-jump.sh /usr/libexec/monitor-jump/jump || exit 1
-chmod 755 /usr/libexec/monitor-jump/jump
-cp scripts/guardian-gate.init /etc/init.d/guardian-gate
-cp scripts/guardian-gate.dsh  /etc/guardian-gate.dsh
-chmod 755 /etc/init.d/guardian-gate /etc/guardian-gate.dsh
+# /etc/init.d/guardian-gate、/etc/guardian-gate.dsh、/usr/libexec/monitor-jump/jump
+# 均由 campusnet install 生成，无需拷贝
 
 # 先建立阻断规则，再注册重载钩子。重载后要重新验证，不能沿用旧许可。
 /usr/libexec/net-guardian.sh gate arm || exit 1
@@ -603,7 +590,7 @@ crontab -l | grep net-guardian          # 只有 */5 * * * * /usr/libexec/net-gu
 顺序不统一会出两个真问题：**ua3f 起得比转发晚**（开机那几秒原始流量出网）、**看门狗比被看管的进程起得晚**（起不来时要等 5 分钟）。
 
 ```sh
-cp scripts/boot-order.sh /usr/libexec/boot-order.sh && chmod 755 /usr/libexec/boot-order.sh
+# /usr/libexec/boot-order.sh 由 campusnet install 生成（也可直接执行 campusnet boot-order）
 sh /usr/libexec/boot-order.sh --dry-run     # 先看会改什么
 sh /usr/libexec/boot-order.sh               # 执行
 ```
@@ -628,7 +615,7 @@ Channel=149             # 自动选信道会落到 60 等 DFS 信道，同样连
 AutoChannelSelect=0
 ```
 
-关 2.4G AP：`scripts/wifi24off.init`（等 `ra0` 出现再 `ifconfig ra0 down`）。
+关 2.4G AP：`/etc/init.d/wifi24off`（由 `campusnet install` 生成；等 `ra0` 出现再 `ifconfig ra0 down`）。
 **不要写 `/etc/rc.local`**——执行太早，驱动还没建出 `ra0`，命令静默失败。
 
 ## 第 8 步：凭据卫生（口令是明文，但可以只停留在内存里）
@@ -667,7 +654,7 @@ logread | grep 'login attempt' | tail -3
 
 ## 资源占用（实测，选装前先看）
 
-向用户说明选装代价时用这组数据。在隔离的 OpenWrt 21.02 环境里逐模块安装实测：储存＝装到闪存上的文件＋新增配置的实际字节数（不含 4K 块对齐）；内存＝常驻进程 RSS（1 MB = 1024 KB），随固件版本与连接数小幅浮动。
+向用户说明选装代价时用这组数据。下表是 sh 版在隔离的 OpenWrt 21.02 环境里逐模块安装的实测（Rust 版只装一个 `/usr/bin/campusnet` 二进制与若干小包装，尚未逐项复测，供量级参考）：储存＝装到闪存上的文件＋新增配置的实际字节数（不含 4K 块对齐）；内存＝常驻进程 RSS（1 MB = 1024 KB），随固件版本与连接数小幅浮动。
 
 | 模块 | 类别 | 储存 | 常驻内存（RSS） |
 | --- | --- | --- | --- |
@@ -695,11 +682,11 @@ logread | grep 'login attempt' | tail -3
 
 - 自定义增量：看护脚本 net-guardian.sh +64.2 KB（含 4 个 init 包装与 guardian-gate.dsh）/ 每个常驻角色 +1.0 MB（闸门另加跳转 uhttpd 0.6 MB；进程看门狗走 cron，0，运行瞬间 ≈1.5 MB）；其余公共库与钩子 +18.6 KB / 0；其余配置 +0.4 KB / 0；面板 +60.9 KB / +0.9 MB；edge-dns +76.2 KB / 0；diag-log +5.3 KB / +0.9 MB；wifi24off 或 apbridge +1 KB 左右 / 0。
 - 例：补齐原第 0–8 步完整核心（看护脚本＋其余公共库与配置）≈15.32 MB 储存、25.5 MB 内存；精简＋面板＋edge-dns ≈15.37 MB 储存、22.8 MB 内存。
-- 精简为什么还留这几份库：campus-drcom.sh 启动即 `. /usr/libexec/net-lib.sh || exit 1` 和 `. /usr/libexec/lan-gate.sh || exit 1`，缺了直接退出；`net-lib.sh` 在 `wan-probe.sh` 缺失时退化成一次裸 `curl`（不写共享缓存）。合并前最小组合实测可正常常驻（RSS 1,024 KB）。
+- 精简为什么还留这几份库（sh 版口径）：campus-drcom.sh 启动即 `. /usr/libexec/net-lib.sh || exit 1` 和 `. /usr/libexec/lan-gate.sh || exit 1`，缺了直接退出；`net-lib.sh` 在 `wan-probe.sh` 缺失时退化成一次裸 `curl`（不写共享缓存）。Rust 版把公共函数与各模块编进同一个二进制，不存在脚本缺库退出的问题；最小组合实测可正常常驻（RSS 1,024 KB）。
 - 内存随并发连接数增长（UA3F HTTP 代理模式，keep-alive 长连接实测）：0 条约 21 MB、10 条 22.8 MB、100 条 27–28 MB、500 条 41–42 MB、1000 条 54–55 MB、2000 条 72 MB（平均约 25–35 KB/连接）。连接全部断开后 RSS 2 分钟内不回落（fd 已回到基线），按峰值预留内存。
 - 跨版本全量占用（QEMU x86_64 隔离实测，含 OpenWrt 系统与内核，1100 条并发连接）：21.02.7 ≈88 MB、22.03.7 ≈94 MB、23.05.6 ≈93 MB、24.10.8 ≈98 MB、25.12.7 ≈97 MB；空闲时 ≈55–66 MB，UA3F 1100 连接 RSS ≈47–49 MB。128 MB 能跑完（25.12 仅剩 ≈3 MB 可用，24.10 约 6 MB），96 MB 实测 OOM。**路由器内存要求：最少 128 MB，推荐 256 MB 及以上。** 新版本只测内存占用，未验证仓库脚本在 fw4/nftables 上的兼容性。
 - 运行期还会在闪存留少量数据：net-guardian.sh box 最近一次快照约 48 KB、认证失败留档每份几 KB、edge-dns hosts/pool/state 1–3 KB；`/tmp` 下的状态、缓存都在内存，不计闪存。
-- 仓库里的 install.sh、local-toolbox.html、tools/ 不装到路由器系统目录（PC 侧或一次性工具），不计入。
+- 仓库里的 `assets/local-toolbox.html`、`tools/`（隐私检查规则）、`src/` 源码与 `scripts/` 示例配置不装到路由器系统目录（PC 侧或构建用），不计入；安装器只装 `/usr/bin/campusnet` 及兼容包装、init 脚本与 `.dsh` 钩子。
 
 ## 选做内容
 
@@ -793,7 +780,8 @@ uci set network.br_campus.type='bridge'; uci add_list network.br_campus.ports='e
 uci set network.campus.device='br-campus'; uci commit network
 
 # 4) 钩子（apbridge 是硬性要求；netguard 已废弃，见 pitfalls 第 3 条）
-cp scripts/apbridge.init /etc/init.d/apbridge && chmod 755 /etc/init.d/apbridge && /etc/init.d/apbridge enable
+# /etc/init.d/apbridge 由 campusnet install 生成，无需拷贝
+/etc/init.d/apbridge enable
 cp /etc/config/network /etc/config/network.good      # 只作手工回滚用，不再有脚本自动回滚
 /etc/init.d/netguard disable 2>/dev/null; rm -f /etc/init.d/netguard /etc/rc.d/*netguard
 /etc/init.d/wifi24off disable
@@ -828,12 +816,12 @@ brctl delif br-campus ra0 2>/dev/null; brctl addif br-lan ra0 2>/dev/null
 用户常问"能不能看实时 CPU/温度/网速"。软件源已死，`luci-app-statistics` 装不了，**不要尝试 opkg**——用自带的 uhttpd 就能做：
 
 ```sh
-# 上传整个 monitor/。若未装主程序，同级 scripts/ 也需包含 wan-probe.sh 和 net-state.sh。
-sh monitor/install.sh
+# 安装器把 monitor-daemon、/www/cgi-bin/monitor 与页面写入系统，无需上传目录
+campusnet install-monitor
 # 打开 http://<LAN IP>/monitor/
 ```
 
-结构：`monitor-daemon`（1 秒采样 → `/tmp/monitor.json`）+ `/www/cgi-bin/monitor`（CGI 吐 JSON）+ `/www/monitor/index.html`（单文件页面，无外部依赖）。
+结构：`monitor-daemon`（1 秒采样 → `/tmp/monitor.json`）+ `/www/cgi-bin/monitor`（CGI 吐 JSON）+ `/www/monitor/index.html` 与 `detail.html`（源文件在 `assets/`，单文件页面，无外部依赖）。
 
 **面板有这些卡**：CPU（占用/温度/负载）、内存、系统存储、连接数、WAN（含"物理口合计"）、
 LAN（对客户端方向）、无线 5G/2.4G（各自上下行）、累计流量；有 eMMC/U 盘时再加硬盘卡（读写速率、容量、健康度）。
@@ -912,12 +900,12 @@ done
 
 **量具提醒**：UA3F 同时挂在 `mangle OUTPUT` 上（`-A OUTPUT -p tcp -j UA3F_OUTPUT`），路由器本机跑 `curl` 量到的 `%{time_connect}` 恒在 0.5 ms 量级，那是到 UA3F 的距离。判读只看 `rc` 与 `%{time_appconnect}`。
 
-部署（脚本 `scripts/edge-dns.sh`，示例配置 `scripts/edge-dns.conf.example`）：
+部署（`campusnet edge-dns`，源码 `src/edgedns.rs`；兼容包装 `/usr/libexec/edge-dns.sh` 由 `campusnet install` 生成；示例配置 `scripts/edge-dns.conf.example`）：
 
 ```sh
-cp scripts/edge-dns.sh /usr/libexec/edge-dns.sh && chmod 755 /usr/libexec/edge-dns.sh
+# /usr/libexec/edge-dns.sh 由 campusnet install 生成，无需拷贝
 cp scripts/edge-dns.conf.example /etc/edge-dns.conf   # 按上面的测试结果填种子候选
-touch /etc/edge-dns.hosts /etc/edge-dns.state /etc/edge-dns.pool   # 池子首轮由脚本用 conf 候选播种
+touch /etc/edge-dns.hosts /etc/edge-dns.state /etc/edge-dns.pool   # 池子首轮由程序用 conf 候选播种
 uci add_list dhcp.@dnsmasq[0].addnhosts='/etc/edge-dns.hosts'
 uci commit dhcp
 /etc/init.d/dnsmasq reload                            # 生成新配置
@@ -928,12 +916,12 @@ EDNS_DRY=1 /usr/libexec/edge-dns.sh                    # 干跑：落点前移�
 /usr/libexec/edge-dns.sh                               # 实跑
 ```
 
-**现场路径和默认值不一样时，不要改脚本**：写 `/etc/edge-dns.env`，脚本启动会 source 它（`EDNS_CONF` / `EDNS_STATE` / `EDNS_HOSTS` / `EDNS_POOL` / `EDNS_STATUS` 等，全部可调项见 `scripts/edge-dns.env.example`）。改脚本本身的话，下次从仓库同步就把改动冲掉了。
+**现场路径和默认值不一样时，不要改程序**：Rust 版只从进程环境变量读取 `EDNS_*`，**不读 `/etc/edge-dns.env`**（sh 版“脚本启动会 source 它”在这里不成立）。把变量直接写在 crontab 那一行（全部可调项见 `scripts/edge-dns.env.example`）：
 
 ```sh
-printf '%s\n' 'EDNS_CONF=/etc/wb-pin.conf' 'EDNS_STATE=/etc/wb-pin.state' \
-  'EDNS_HOSTS=/etc/wb-pin.hosts' 'EDNS_POOL=/etc/wb-pin.pool' \
-  'EDNS_STATUS=/tmp/dns-pin.status' > /etc/edge-dns.env
+# 例：换一套路径
+( crontab -l 2>/dev/null | grep -v '/usr/libexec/edge-dns\.sh'
+  echo '* * * * * EDNS_CONF=/etc/wb-pin.conf EDNS_STATE=/etc/wb-pin.state EDNS_HOSTS=/etc/wb-pin.hosts EDNS_POOL=/etc/wb-pin.pool EDNS_STATUS=/tmp/dns-pin.status /usr/libexec/edge-dns.sh' ) | crontab -
 ```
 
 **五个必须知道的坑**：
@@ -999,7 +987,7 @@ done
 ls -1 /etc/rc.d/ | sed 's/^[SK][0-9]*//' | sort -u | head -40   # 复查还剩哪些 S 链接
 ```
 
-`install.sh` 里也是同一个列表（`IDLE_SVCS`），装的时候就顺手停掉。这条清单来自一台真实设备的 `ubus call service list` + `ps` 交叉比对，**不是照着包名猜的**——`miniupnpd` 停了之后 `zone_wan_input` 里那条 `-j MINIUPNPD` 会指向空链，无害。
+`campusnet install`（`src/installer.rs`）里也是同一个列表，装的时候就顺手停掉。这条清单来自一台真实设备的 `ubus call service list` + `ps` 交叉比对，**不是照着包名猜的**——`miniupnpd` 停了之后 `zone_wan_input` 里那条 `-j MINIUPNPD` 会指向空链，无害。
 
 **② `appfilter` / `oafd`：关着的功能还在吃资源**
 
@@ -1020,7 +1008,7 @@ pidof oafd                              # 但进程还在跑
 
 **③ 只留一套 DNS 钉住脚本**
 
-仓库已统一为 `edge-dns.sh`（旧的 `dns-pin.sh` 已删除）。现场若还留着旧文件/旧任务，属于死文件或冲突源，而"改错文件"是这类部署最常见的翻车点：
+Rust 版已统一为 `campusnet edge-dns`（兼容包装 `/usr/libexec/edge-dns.sh`，旧的 `dns-pin.sh` 不再提供）。现场若还留着旧文件/旧任务，属于死文件或冲突源，而"改错文件"是这类部署最常见的翻车点：
 
 ```sh
 crontab -l | grep -E 'dns-pin|edge-dns'                 # 谁在跑
@@ -1028,7 +1016,7 @@ ls -la /usr/libexec/*dns-pin* /usr/libexec/*edge-dns*   # 谁还在
 rm -f /usr/libexec/wb-dns-pin.sh /usr/libexec/wb-dns-pin-v3.sh /usr/libexec/dns-pin.sh
 ```
 
-同理，`/etc/edge-dns.env` 改写路径时注意**介质不是一回事**：`state` / `hosts` / `pool` 从默认的 `/etc/edge-dns.*` 换成 `/etc/wb-pin.*` 只是**改名，仍在 overlay（闪存）**，这是刻意的——`dnsmasq` 的 `addnhosts` 指向 `hosts` 文件，启动时文件不存在要么告警要么就没有任何钉住记录；且重启后要等一个探测轮次（最长 5 分钟）才有第一轮探测，这段窗口内所有域名都回落上游解析。
+同理，用 `EDNS_*` 环境变量（写在 crontab 行里，Rust 版不读 `/etc/edge-dns.env`）改写路径时注意**介质不是一回事**：`state` / `hosts` / `pool` 从默认的 `/etc/edge-dns.*` 换成 `/etc/wb-pin.*` 只是**改名，仍在 overlay（闪存）**，这是刻意的——`dnsmasq` 的 `addnhosts` 指向 `hosts` 文件，启动时文件不存在要么告警要么就没有任何钉住记录；且重启后要等一个探测轮次（最长 5 分钟）才有第一轮探测，这段窗口内所有域名都回落上游解析。
 
 真正落在 tmpfs 的只有运行期文件：`/tmp/edge-dns/` 下的 `status` / `log` / `lock` / `sched` / `skip` / `fail` / `score` / `round` / `iv` / `vol` / `churn` 等，重启即清，失败计数归零正好等于"重新开始数"。
 
@@ -1164,6 +1152,8 @@ curl -s -m 8 --interface "$BIP" -o /dev/null -w 'backup_probe=%{http_code}\n' \
 
 把第 4 步的只读看门狗**有条件地**升回"能摘路由"，但加一条硬前提：**先确认备份口自己有地址、有默认路由**。做不到就退回只读模式，不动路由。
 
+> 本节代码沿用 sh 版的 shell 函数写法，仅作逻辑示意；Rust 版出口看门狗在 `src/guard.rs`，要实装需改源码并重新构建。
+
 ```sh
 # 追加到 net-guardian.sh 的 guard 角色顶部
 BACKUP_IF=${BACKUP_IF:-apcli0}
@@ -1266,8 +1256,8 @@ openssl crl2pkcs7 -nocrl -certfile /etc/ssl/certs/ca-certificates.crt \
   | openssl pkcs7 -print_certs -noout | grep -i emsign
 
 # 2) 干跑 → 执行（自动备份 bundle，可重复执行；会删匹配的 .crt 及 hash 软链）
-sh tools/distrust-ca.sh emSign
-sh tools/distrust-ca.sh emSign --apply
+campusnet distrust-ca emSign
+campusnet distrust-ca emSign --apply
 
 # 3) 验证：bundle 里 emSign 计数应为 0，且证书校验必须失败
 openssl crl2pkcs7 -nocrl -certfile /etc/ssl/certs/ca-certificates.crt \

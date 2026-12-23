@@ -1,6 +1,6 @@
 # 校园网门户协议实录（Dr.COM / 城市热点 BOSS）
 
-> **Rust 版说明**：本仓库是 `gh-campus-network` 的 Rust 版。全部功能用 Rust（std-only）重写为单二进制 `campusnet`，源码位于 `src/`，通过 `Cargo.toml` 与 `scripts/build-router.sh` 构建；除此之外，本说明文档正文与 sh 版仓库保持一致。
+> **Rust 版说明**：本仓库是 `gh-campus-network` 的 Rust 版。全部功能用 Rust（std-only）重写为单二进制 `campusnet`，源码位于 `src/`，通过 `Cargo.toml` 与 `scripts/build-router.sh` 构建。本文是门户协议实测记录，与实现语言无关；Rust 版实现见 `src/drcom.rs`。
 
 > 本文是 2026-10 在一台 MTK Filogic 系列运营商定制路由器（ImmortalWrt 21.02, 内核 5.4.284）上的实测记录。
 > 目的：以后门户若改版，照着这里的"证据"重新比对，能快速判断改了哪一环。

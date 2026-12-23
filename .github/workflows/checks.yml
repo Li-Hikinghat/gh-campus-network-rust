@@ -1,0 +1,53 @@
+name: checks
+
+# 代码正确性检查（与 privacy 分开）：
+#   - cargo build --release --locked   发布构建能过
+#   - cargo test --locked              现有单元测试能过
+#   - cargo fmt / cargo clippy         只作提示，暂不阻塞（见下）
+#
+# 为什么 fmt / clippy 暂不阻塞：本仓库现有代码尚未整体 rustfmt（实测 diff 近 1 万行），
+# clippy -D warnings 也有约 80 条告警。若直接设为硬门禁，所有 PR（包括只改几行文档的）
+# 都会因为历史代码而判红。等整体跑过 `cargo fmt` 并清完 clippy 告警后，把下面两步的
+# `|| echo ...` 去掉即可升级为硬门禁，同时把状态检查 `checks` 加入 main 的分支保护。
+#
+# 第三方 PR 改坏编译或测试时，build / test 会判红；要让它阻塞合并，
+# 需在 main 的分支保护（或 ruleset）里把状态检查 `checks` 设为必需。
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: checks-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    name: checks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装最新稳定版 Rust（含 rustfmt / clippy）
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt,clippy
+          rustup default stable
+          rustc --version
+          cargo --version
+
+      - name: 发布构建
+        run: cargo build --release --locked
+
+      - name: 单元测试
+        run: cargo test --locked
+
+      - name: 格式提示（不阻塞）
+        run: cargo fmt --all -- --check || echo "::notice::rustfmt 提示：现有代码尚未整体格式化，本步不阻塞合并"
+
+      - name: Clippy 提示（不阻塞）
+        run: cargo clippy --locked --all-targets -- -D warnings || echo "::notice::clippy 提示：现有代码尚有告警未清零，本步不阻塞合并"

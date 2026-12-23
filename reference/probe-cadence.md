@@ -1,6 +1,6 @@
 # 探测节拍：实测值、依据与"为什么不能照抄手机"
 
-> **Rust 版说明**：本仓库是 `gh-campus-network` 的 Rust 版。全部功能用 Rust（std-only）重写为单二进制 `campusnet`，源码位于 `src/`，通过 `Cargo.toml` 与 `scripts/build-router.sh` 构建；除此之外，本说明文档正文与 sh 版仓库保持一致。
+> **Rust 版说明**：本仓库是 `gh-campus-network` 的 Rust 版。全部功能用 Rust（std-only）重写为单二进制 `campusnet`，源码位于 `src/`，通过 `Cargo.toml` 与 `scripts/build-router.sh` 构建。本文的节拍实测与依据同样适用于 Rust 版；正文中 `net-guardian.sh guard`、`diag-log.sh`、`edge-dns.sh` 等为 sh 版历史名称，Rust 版对应 `campusnet net-guardian guard`、`campusnet diag-log`、`campusnet edge-dns` 等子命令，真随机由 `src/util.rs` 实现。
 
 > 2026-12-13 实测记录。起因是路由器上有一批"固定周期"的探测（20 s / 30 s / 1 min），
 > 精确步进本身就是指纹；而手机类设备不是这么干的。这份文档把两边都量了一遍，
@@ -15,10 +15,9 @@
 | `edge-dns.sh` | 早期 `dns-pin.sh` 用 `awk srand(时间)` 取 2–6 分钟（已删除） | **每域名自适应 60–300 s**（初始 120，稳定 +60，切换 −60，全不通压到 60）；批量探测之间 3–7 s 真随机冷却 | — | 节拍随结果自适应；随机只用于冷却与 DoH 选源（`/dev/urandom`） |
 | `ntpd` | 64 s → 1024 s 退避 | 不变 | 4 个源 | 协议自带退避，本来就是不规则 |
 
-"真随机"的实现：`scripts/urandom.sh`，熵源 `/dev/urandom`（内核 CSPRNG），
-取整用**拒绝采样**消除取模偏置。本固件**没有 `od`**（返回 127），所以字节读取走
-`hexdump -n 4 -e '4/1 "%02x"'`；两者都缺时返回失败，调用方回落固定值并记日志——
-**不退回 `$RANDOM` / `awk srand()`**，那只是看起来随机。
+"真随机"的实现：sh 版为 `scripts/urandom.sh`（历史文件，Rust 仓库已不含）；Rust 版对应 `src/util.rs` 的 `rand_range`，熵源同为 `/dev/urandom`（内核 CSPRNG，可用 `URANDOM_DEV` 覆盖），
+取整用**拒绝采样**消除取模偏置。sh 版记录的“本固件**没有 `od`**（返回 127）→ 走 `hexdump`”是脚本时代的约束，Rust 版直接读 4 字节并拒绝越界值，不再依赖 `od`/`hexdump`；读取失败时调用方回落固定值——
+**不退回 `$RANDOM` / `awk srand()`**，那只是看起来随机。`campusnet urandom [桶数] [抽样次数]` 只用于演示桶分布，不提供可 `source` 的 shell 函数。
 
 ## 2. 小米设备侧（真实设备实测）
 
@@ -84,9 +83,8 @@ tcpdump -i br-lan -n -c1 2>/dev/null >/dev/null; \
 # 看 diag 的日志间隔
 logread | grep 'user.notice diag ' | tail -8 | awk '{print $4, $5}'
 
-# 验证熵源与分布（300 次抽样）
-for i in $(seq 1 300); do . /usr/libexec/urandom.sh; urandom_range 120 360; done | sort -n | \
-  awk '{a[NR]=$1} END{print "min",a[1],"p50",a[int(NR/2)],"max",a[NR]}'
+# 验证熵源与分布（Rust 版：campusnet urandom 只做桶分布演示，6 个桶、300 次抽样）
+campusnet urandom 6 300
 
 # 抓一台终端的连通性探测（换成它的 MAC）
 tcpdump -i br-lan -n -tt -A 'ether host <MAC> and tcp port 80' | grep -E 'Host: |generate_204'

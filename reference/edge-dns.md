@@ -1,10 +1,10 @@
 # EdgeDNS：DNS 钉住（评分 + 多 A）规则、坑与验证
 
-> **Rust 版说明**：本仓库是 `gh-campus-network` 的 Rust 版。全部功能用 Rust（std-only）重写为单二进制 `campusnet`，源码位于 `src/`，通过 `Cargo.toml` 与 `scripts/build-router.sh` 构建；除此之外，本说明文档正文与 sh 版仓库保持一致。
+> **Rust 版说明**：本仓库是 `gh-campus-network` 的 Rust 版。全部功能用 Rust（std-only）重写为单二进制 `campusnet`，源码位于 `src/`，通过 `Cargo.toml` 与 `scripts/build-router.sh` 构建。本文记录规则与实测结论，与 sh 版同一套口径；部署与调用按 Rust 版实现：使用 `campusnet edge-dns`（源码 `src/edgedns.rs`，兼容包装 `/usr/libexec/edge-dns.sh` 由 `campusnet install` 生成），配置为 `scripts/edge-dns.conf.example` 与 `scripts/edge-dns.env.example`（后者只列出环境变量名；Rust 版只读进程环境变量，不读 `/etc/edge-dns.env`）。
 
 > 本文是 2026-12 在一台 ImmortalWrt 21.02 上的实测总结。
 > 目标不是"翻墙"，而是**在目标站点有多个边缘 IP、且封锁只发生在部分 IP 上时，让域名解析落到能通的那个 IP**。
-> 配套脚本：`scripts/edge-dns.sh`，示例配置：`scripts/edge-dns.conf.example`、`scripts/edge-dns.env.example`。
+> 配套实现：`campusnet edge-dns`（`src/edgedns.rs`；兼容包装 `/usr/libexec/edge-dns.sh`），示例配置：`scripts/edge-dns.conf.example`、`scripts/edge-dns.env.example`。
 
 ## 1. 先判定：污染、IP 黑洞、还是 SNI 封锁（不判定就动手，大概率白做）
 
@@ -103,7 +103,7 @@ done
 - **池默认值**：`EDNS_POOL_MIN=4`、`EDNS_POOL_MAX=16`、`EDNS_POOL_GROW=2`、`EDNS_POOL_MULTI_MAX` 默认跟随 `EDNS_POOL_MAX`（16）、`EDNS_SHRINK_ROUNDS=4`、`EDNS_DUP_RETRY_POOL_MIN=3`。
 - **DoH 源**：池 ≤ `EDNS_POOL_MULTI_MAX` 时随机用腾讯 `doh.pub` 与阿里 `dns.alidns.com/resolve` 双源；第一个源给出的地址探通就短路。两源应答去重排序后完全相同且池 > `EDNS_DUP_RETRY_POOL_MIN` 时，向先请求的源再要一次。
 
-规则总表与实现细节以 `scripts/edge-dns.sh` 头部注释为准。
+规则总表与实现细节以 `src/edgedns.rs` 与 `scripts/edge-dns.env.example` 为准。
 
 ## 4. 客户端侧多 A 池（只下发验证过的地址）
 
@@ -146,7 +146,7 @@ done
 ## 6. 部署
 
 ```sh
-cp scripts/edge-dns.sh /usr/libexec/edge-dns.sh && chmod 755 /usr/libexec/edge-dns.sh
+# /usr/libexec/edge-dns.sh 由 campusnet install 生成，无需拷贝
 cp scripts/edge-dns.conf.example /etc/edge-dns.conf      # 按 §1 的判定结果填种子候选
 touch /etc/edge-dns.hosts /etc/edge-dns.state /etc/edge-dns.pool
 uci add_list dhcp.@dnsmasq[0].addnhosts='/etc/edge-dns.hosts'
@@ -159,12 +159,11 @@ EDNS_DRY=1 /usr/libexec/edge-dns.sh    # 干跑：落点前移到 /tmp/edge-dns/
 /usr/libexec/edge-dns.sh               # 实跑
 ```
 
-**现场路径与默认值不同时不要改脚本**：写 `/etc/edge-dns.env`，脚本启动会 source 它。例如沿用现场已有的 `/etc/wb-pin.*` 文件名：
+**现场路径与默认值不同时不要改程序**：Rust 版只从进程环境变量读取 `EDNS_*`，**不读 `/etc/edge-dns.env`**。把变量写在 crontab 那一行，例如沿用现场已有的 `/etc/wb-pin.*` 文件名：
 
 ```sh
-printf '%s\n' 'EDNS_CONF=/etc/wb-pin.conf' 'EDNS_STATE=/etc/wb-pin.state' \
-  'EDNS_HOSTS=/etc/wb-pin.hosts' 'EDNS_POOL=/etc/wb-pin.pool' \
-  'EDNS_STATUS=/tmp/dns-pin.status' > /etc/edge-dns.env
+( crontab -l 2>/dev/null | grep -v '/usr/libexec/edge-dns\.sh'
+  echo '* * * * * EDNS_CONF=/etc/wb-pin.conf EDNS_STATE=/etc/wb-pin.state EDNS_HOSTS=/etc/wb-pin.hosts EDNS_POOL=/etc/wb-pin.pool EDNS_STATUS=/tmp/dns-pin.status /usr/libexec/edge-dns.sh' ) | crontab -
 ```
 
 注意：`EDNS_STATUS` 若指向旧状态文件，面板无需改配置即可读到新数据；状态行里 `po` 是池大小、`v` 是近 1 小时切换次数。可调项全在 `scripts/edge-dns.env.example`，包含路径、池、节拍、探测超时、夜间静默与变动分参数。
@@ -245,7 +244,7 @@ cron 与手动执行可能撞车：用 `mkdir` 锁。切换要"当前 IP 可用�
 | 需跨重启保留 | `conf` / `state` / `hosts` / `pool` | `/etc`（overlay） | 保留 |
 | 一次性 | `status` / `log` / `lock` / `skip` / `fail` / `score` / `round` / `sched` / `iv` / `vol` / `churn` 等运行期文件 | `/tmp/edge-dns/`（tmpfs） | 清空 |
 
-`/etc/edge-dns.env` 只改路径、不改介质：把 `state` 指到 `/etc/wb-pin.*` 仍在 overlay 上。别为了省写入把 `state` 迁到 `/tmp`——代价是重启后所有域名一起回落上游解析，直到下一轮探测。
+`EDNS_*` 环境变量只改路径、不改介质：把 `state` 指到 `/etc/wb-pin.*` 仍在 overlay 上。别为了省写入把 `state` 迁到 `/tmp`——代价是重启后所有域名一起回落上游解析，直到下一轮探测。
 
 ## 9. 客户端侧三个隐形坑
 

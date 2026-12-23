@@ -122,10 +122,10 @@ git push --force --all && git push --force --tags
 - 同一短名在不同函数含义不同时，按函数分别取有意义的名字（例如 `score_mode` 里的 `speed_value`、`opt_switch` 里的 `candidate_score`），不要为了省字复用一个含糊名字。
 - **允许保留的短名仅限**：`ip`、`url` 这类通用技术词、位置参数 `$1`/`$2`、外部契约字段（状态行 JSON 的 `h`/`st`/`ip`/`n`/`c`/`sc`/`iv`/`po`/`v`）、环境变量（`EDNS_*` / `DNS_PIN_*`）、文件与目录名。
 - **外部契约不改名**：状态行 JSON 字段、环境变量名、配置文件路径、函数名与调用约定属于对外接口，内部变量重命名时不得改动它们；行为保持不变。
-- 改名后必须跑语法检查与现有测试（如 `sh -n`、`node --check`、`tests/rules-test.sh`），确认行为不变再提交。
+- 改名后必须跑语法检查与现有测试（`cargo build --release --locked`、`cargo test --locked`），确认行为不变再提交（与 CI 的 `checks` 工作流一致）。
 
 ## 6. 构建与编译纪律（Rust 版）
 
 - 本仓库所有代码的编译（含本地校验、测试与发布构建）**必须**在云电脑上完成，不得在开发机或其他环境编译。
-- 必须使用**最新 LTS 版 Rust**（即 `rustup` 的 `stable` 最新稳定版）编译：编译前先在云电脑执行 `rustup update stable`，并用 `rustc --version` 确认已更新到最新版本；禁止使用旧工具链或固定旧版本编译。
+- 必须使用**最新稳定版 Rust**（即 `rustup` 的 `stable` 最新稳定版）编译：编译前先在云电脑执行 `rustup update stable`，并用 `rustc --version` 确认已更新到最新版本；禁止使用旧工具链或固定旧版本编译。
 - 标准构建命令：`cargo build --release --locked`；交叉编译路由器固件使用 `scripts/build-router.sh`。提交前须在云电脑上用最新稳定版编译通过。

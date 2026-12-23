@@ -1,6 +1,6 @@
 # 历史变更记录
 
-> **Rust 版说明**：本仓库是 `gh-campus-network` 的 Rust 版。全部功能用 Rust（std-only）重写为单二进制 `campusnet`，源码位于 `src/`，通过 `Cargo.toml` 与 `scripts/build-router.sh` 构建；除此之外，本说明文档正文与 sh 版仓库保持一致。
+> **Rust 版说明**：本仓库是 `gh-campus-network` 的 Rust 版。全部功能用 Rust（std-only）重写为单二进制 `campusnet`，源码位于 `src/`，通过 `Cargo.toml` 与 `scripts/build-router.sh` 构建。以下为从 sh 版沿用的历史变更记录，保留原文和当时的章节编号；Rust 版自身的变更以 GitHub Releases 与提交记录为准（当前为 v0.1 Pre-release）。
 
 [返回项目首页](README.md) · [目录树](TREE.md)
 
