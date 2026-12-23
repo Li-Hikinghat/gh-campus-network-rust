@@ -1,17 +1,17 @@
-# 校园网 × OpenWrt / ImmortalWrt
+# 校园网 × OpenWrt / ImmortalWrt（Rust 版）
 
-> **Rust 版说明**：本仓库是 `gh-campus-network` 的 Rust 版。全部功能用 Rust（std-only）重写为单二进制 `campusnet`，源码位于 `src/`，通过 `Cargo.toml` 与 `scripts/build-router.sh` 构建；除此之外，本说明文档正文与 sh 版仓库保持一致。
+> **Rust 版说明**：本仓库是 `gh-campus-network` 的 Rust 版。全部功能用 Rust（std-only）重写为单二进制 `campusnet`，源码位于 `src/`，通过 `Cargo.toml` 与 `scripts/build-router.sh` 构建；路由器上的 `/usr/libexec/*.sh`、`/etc/init.d/*`、`/etc/*.dsh` 由 `campusnet install` 生成，是指向 `campusnet <子命令>` 的兼容包装。
 
-高校校园网的 Dr.COM 自动认证、掉线诊断和路由器监控脚本。实测环境为一台 MTK Filogic 路由器、ImmortalWrt 21.02-SNAPSHOT 和中国移动线路。电信线路未验证。
+高校校园网的 Dr.COM 自动认证、掉线诊断和路由器监控工具。实测环境为一台 MTK Filogic 路由器、ImmortalWrt 21.02-SNAPSHOT 和中国移动线路。电信线路未验证。
 
 [部署skill](SKILL.md) · [验收清单](SKILL.md#验收清单) · [回滚](SKILL.md#回滚) · [网络状态说明](reference/net-state.md) · [目录树](TREE.md) · [历史变更记录](CHANGELOG.md)
 
-> **安装前请备份网络和防火墙配置，保留有线 LAN 管理通道。** 即使不传 `--switch`，[安装脚本](scripts/install.sh) 也会暂停 LAN 外发。校园口未成为默认出口时，客户端会一直无法上网。
+> **安装前请备份网络和防火墙配置，保留有线 LAN 管理通道。** 即使不传 `--switch`，`campusnet install`（[src/installer.rs](src/installer.rs)）也会暂停 LAN 外发。校园口未成为默认出口时，客户端会一直无法上网。
 
 ## 1. 适用范围
 
 - 实测门户为城市热点 Dr.COM BOSS。楼栋 VLAN 和门户参数可能变化，换楼后需重新核对，详见[门户协议记录](reference/portal-protocol.md)。
-- 主安装脚本面向 `fw3`、`iptables` 和 `ipset`。IPv6 已启用时还需 `ip6tables`。`fw4` 及绕过防火墙的流量分载、硬件加速不适用。
+- 安装器面向 `fw3`、`iptables` 和 `ipset`。IPv6 已启用时还需 `ip6tables`。`fw4` 及绕过防火墙的流量分载、硬件加速不适用。
 - 仅供个人学习和授权使用。学校禁止多设备共享，请遵守校园网管理规定。
 
 ## 2. 整体架构
@@ -25,23 +25,39 @@
         │
    ┌────┴─────────────────────────────────────────┐
    │  UA3F (TPROXY :1080)                         │  ← 终结全部 TCP，改 UA、TTL=64、无 TS
-   │  campus-drcom  (每 60s 探测，掉线自动重登)    │
-   │  net-guardian.sh guard (12–28s，续期认证许可) │
+   │  campusnet campus-drcom  (每 60s 探测，掉线自动重登) │
+   │  campusnet net-guardian guard (12–28s，续期认证许可) │
    └────┬───────────────────────────────────────────┘
         │ eth0.2 (campus)
    校园网 10.x.x
    metric 0（唯一默认出口）
 ```
 
+### 构建与安装
+
+本仓库只有一份源码，产物是单个可执行文件 `campusnet`：
+
+- 宿主架构编译：`cargo build --release --locked`，产物在 `target/release/campusnet`。
+- 路由器交叉编译（aarch64 musl 静态）：`sh scripts/build-router.sh`，产物为 `bin/campusnet-aarch64_cortex-a53` 和 `bin/campusnet-aarch64_cortex-a53-stripped`。
+- 编译须在云电脑上用最新稳定版 Rust 完成，见 [AGENTS.md](AGENTS.md) 第 6 节。
+
+```sh
+scp bin/campusnet-aarch64_cortex-a53 root@<路由器>:/tmp/campusnet
+ssh root@<路由器> 'chmod +x /tmp/campusnet && /tmp/campusnet install <账号> <密码> --vlan <楼栋VLAN>'
+# 试切默认出口加 --switch；--iface / --acname / --portal 等参数见 campusnet install --help
+```
+
+安装器会把二进制装到 `/usr/bin/campusnet`，在 `/usr/libexec/`、`/etc/init.d/`、`/etc/` 写入兼容包装、服务脚本与 `fw3` 钩子，并完成认证配置、LAN 阻断和门户屏蔽；单独安装面板用 `campusnet install-monitor`。
+
 ### 安装前检查
 
-1. **备份配置和服务清单**。记录默认路由、接口优先级、计划任务和自启服务。安装脚本会改写计划任务，还会关闭 Tailscale、ZeroTier、MosDNS 等服务的开机自启。
-2. **上传完整的 [scripts/](scripts/) 目录**。主安装脚本会安装 [wan-probe.sh](scripts/wan-probe.sh)、[urandom.sh](scripts/urandom.sh)、[net-lib.sh](scripts/net-lib.sh) 和 [net-state.sh](scripts/net-state.sh)。单独安装[面板](monitor/install.sh)时，若路由器尚无探测库，请同时上传同级 `scripts/` 下的 `wan-probe.sh` 和 `net-state.sh`。
-3. **确认是否切换出口**。新建 `campus` 时设置 `defaultroute=0`，重装保留已有接口配置。只有传入 `--switch` 才会启用默认路由并将 `metric` 设为 `0`。试切失败时，脚本会尝试恢复这两项设置，其他安装改动会保留。
+1. **备份配置和服务清单**。记录默认路由、接口优先级、计划任务和自启服务。安装器会改写计划任务，还会关闭 Tailscale、ZeroTier、MosDNS 等服务的开机自启。
+2. **准备好与路由器架构匹配的 `campusnet` 二进制并在路由器上运行 `campusnet install`**。安装器会生成全部兼容包装（`campus-drcom.sh`、`net-guardian.sh`、`net-state.sh`、`wan-probe.sh` 等），不需要逐个拷贝脚本；单独安装[面板](src/monitor.rs)用 `campusnet install-monitor`，缺少探测包装时会自动补齐。
+3. **确认是否切换出口**。新建 `campus` 时设置 `defaultroute=0`，重装保留已有接口配置。只有传入 `--switch` 才会启用默认路由并将 `metric` 设为 `0`。试切失败时，安装器会尝试恢复这两项设置，其他安装改动会保留。
 
 ## 3. 运行状态
 
-[认证服务](scripts/campus-drcom.sh)负责登录和掉线重试。看护脚本 [net-guardian.sh](scripts/net-guardian.sh) 一个文件四个角色：`guard` 是出口看门狗，连续探测失败 3 次后标记 `degraded`（门户也没响应）或 `curfew`（门户仍应答、能认证但外网不通），不修改路由；`gate` 是伪装闸门；`box` 是断网黑匣子；`check` 是进程看门狗，检查服务心跳。公共函数在 [net-lib.sh](scripts/net-lib.sh)，各脚本 `source` 它。
+认证服务 [`campusnet campus-drcom`](src/drcom.rs) 负责登录和掉线重试。看护子命令 [`campusnet net-guardian`](src/guard.rs) 一个入口四个角色：`guard` 是出口看门狗（`src/guard.rs`），连续探测失败 3 次后标记 `degraded`（门户也没响应）或 `curfew`（门户仍应答、能认证但外网不通），不修改路由；`gate` 是伪装闸门（`src/disguise.rs`）；`box` 是断网黑匣子（`src/blackbox.rs`）；`check` 是进程看门狗（`src/watchdog.rs`），检查服务心跳。公共函数已编入同一二进制（`src/util.rs`），路由器上的 `/usr/libexec/*.sh` 只是兼容包装。
 
 ### 未认证时的流量阻断
 
@@ -52,25 +68,25 @@
 
 ### 3.1 状态面板与 DNS 钉住
 
-安装[监控面板](monitor/)后，从局域网打开 `http://<路由器 LAN 地址>/monitor/`。面板从 `/tmp/monitor.json` 读取快照。若读数长期不变，间隔几秒查看两次 `/cgi-bin/monitor`，确认 `up` 在增长。页面显示“实时”时也可能读到旧快照。
+安装[监控面板](assets/index.html)（`campusnet install-monitor`）后，从局域网打开 `http://<路由器 LAN 地址>/monitor/`。面板从 `/tmp/monitor.json` 读取快照。若读数长期不变，间隔几秒查看两次 `/cgi-bin/monitor`，确认 `up` 在增长。页面显示“实时”时也可能读到旧快照。
 
-[DNS 钉住卡片](reference/edge-dns.md)上的“正常”表示当前地址可达，“异常”表示本轮探测全部失败，“直连”表示已恢复上游解析，“静默”“无网”表示夜间静默或当前无网、本轮未探测。默认连续 3 轮失败才解除钉住。悬停时的数字是本轮实际探测的地址数。
+[DNS 钉住卡片](reference/edge-dns.md)（`campusnet edge-dns`，`src/edgedns.rs`）上的“正常”表示当前地址可达，“异常”表示本轮探测全部失败，“直连”表示已恢复上游解析，“静默”“无网”表示夜间静默或当前无网、本轮未探测。默认连续 3 轮失败才解除钉住。悬停时的数字是本轮实际探测的地址数。
 
 ### 3.2 安装模式与资源占用
 
-在隔离的 OpenWrt 21.02 环境里逐模块安装实测：储存为安装文件与新增配置的实际字节数（不含 4K 块对齐），内存为常驻进程 RSS（1 MB = 1024 KB），随固件版本与连接数小幅浮动。
+Rust 版只装一个 `/usr/bin/campusnet` 二进制（大小以 `scripts/build-router.sh` 产物为准，路由器上 `ls -l /usr/bin/campusnet` 可查）和若干小包装脚本，不再安装多份 shell 脚本。下表是 sh 版在隔离 OpenWrt 21.02 环境逐模块安装的实测数据（储存为安装文件与新增配置的实际字节数，不含 4K 块对齐；内存为常驻进程 RSS，1 MB = 1024 KB），Rust 版尚未逐项复测，供选装权衡与量级参考：
 
-| 模式 | 包含内容 | 储存 | 常驻内存 |
+| 模式 | 包含内容（sh 版口径） | 储存 | 常驻内存 |
 | --- | --- | --- | --- |
-| 精简（仅装必要内容） | UA3F＋自动认证最小集：campus-drcom.sh 及其直接引用的 lan-gate.sh、wan-probe.sh、net-lib.sh，含对应配置与自启 | ≈15.24 MB | ≈21.9 MB |
+| 精简（仅装必要内容） | UA3F＋自动认证最小集：campus-drcom 及其直接引用的 lan-gate、wan-probe、net-lib，含对应配置与自启 | ≈15.24 MB | ≈21.9 MB |
 | 全量 | 精简＋看门狗、黑匣子、伪装闸门、状态面板、edge-dns、diag-log、2.4G 钩子 | ≈15.46 MB | ≈27.3 MB |
 | 用户自定义 | 精简＋按需选装（增量见下） | 15.24 MB ＋所选增量 | 21.9 MB ＋所选增量 |
 
-- 占用大头仍是 UA3F：安装文件 15.20 MB，运行 RSS ≈20.9 MB；自动认证部分（campus-drcom 加它直接引用的三份库 net-lib.sh、lan-gate.sh、wan-probe.sh）约 40 KB 储存、1.0 MB 内存。campus-drcom 启动即 `source net-lib.sh` 与 `source lan-gate.sh`，缺了会直接退出，所以精简要保留这两份库（net-lib.sh 还会 source wan-probe.sh）。
+- 占用大头仍是 UA3F：安装文件 15.20 MB，运行 RSS ≈20.9 MB；自动认证部分（campus-drcom 加它直接引用的三份公共库）约 40 KB 储存、1.0 MB 内存。Rust 版已把各模块与公共函数编译进同一个二进制，不再有脚本 `source` 依赖（sh 版缺 `net-lib.sh` 会直接退出）。
 - 内存随并发连接数上升：UA3F 空闲 ≈21 MB，100 条并发 ≈27 MB、500 条 ≈41 MB、1000 条 ≈54–55 MB、2000 条 ≈72 MB（每千条约 +25–33 MB）；连接断开后 RSS 2 分钟内不回落，只释放文件描述符。
 - 跨版本全量占用（含 OpenWrt 基础系统与内核，1100 条并发连接）：OpenWrt 21.02.7 ≈88 MB、22.03.7 ≈94 MB、23.05.6 ≈93 MB、24.10.8 ≈98 MB、25.12.7 ≈97 MB（空闲时约 55–66 MB，UA3F 在 1100 条时 RSS ≈47–49 MB）。128 MB 内存可跑完 1100 连接（25.12 仅余 ≈3 MB 可用），96 MB 会 OOM。**路由器内存要求：最少 128 MB，推荐 256 MB 及以上。**
-- 可选增量：看护脚本（net-guardian.sh，四个角色，含 4 个 init 包装与 guardian-gate.dsh）+64.2 KB / 每个常驻角色 +1.0 MB（伪装闸门另加跳转 uhttpd 0.6 MB，即 +1.6 MB；进程看门狗走 cron，0，瞬间 ≈1.5 MB）；其余公共库与钩子 +18.6 KB / 0；面板 +60.9 KB / +0.9 MB；edge-dns +76.2 KB / 0（峰值 ≈3 MB）；diag-log +5.3 KB / +0.9 MB；2.4G 钩子 +1 KB 左右 / 0。例：精简＋面板＋edge-dns ≈15.37 MB 储存、22.8 MB 内存；补齐看护脚本与其余公共库（即原第 0–8 步完整核心）≈15.32 MB、25.5 MB。
-- 进程看门狗（`net-guardian.sh check`）不常驻（cron 每 5 分钟，运行瞬间 ≈1.5 MB）；选做 A/E/G 只改配置或一次性执行，不增加常驻占用。
+- 可选增量（sh 版实测）：看护脚本（四个角色，含 4 个 init 包装与 guardian-gate.dsh）+64.2 KB / 每个常驻角色 +1.0 MB（伪装闸门另加跳转 uhttpd 0.6 MB，即 +1.6 MB；进程看门狗走 cron，0，瞬间 ≈1.5 MB）；其余公共库与钩子 +18.6 KB / 0；面板 +60.9 KB / +0.9 MB；edge-dns +76.2 KB / 0（峰值 ≈3 MB）；diag-log +5.3 KB / +0.9 MB；2.4G 钩子 +1 KB 左右 / 0。例：精简＋面板＋edge-dns ≈15.37 MB 储存、22.8 MB 内存；补齐看护脚本与其余公共库（即原第 0–8 步完整核心）≈15.32 MB、25.5 MB。
+- 进程看门狗（`campusnet net-guardian check`）不常驻（cron 每 5 分钟，运行瞬间 ≈1.5 MB）；选做 A/E/G 只改配置或一次性执行，不增加常驻占用。
 
 ## 4. 断网排查
 
@@ -78,7 +94,7 @@
 
 默认方案只使用校园口。没有可用的备用 WAN 时，删除唯一的默认路由会让整个局域网断网。恢复原上网方式前，先确认原 WAN 仍可用。单独调高 `metric` 无法恢复已断开的线路。
 
-在路由器上运行 `sh /usr/libexec/net-state.sh -j`，查看 `state`、`code` 和数据来源。下表中的 HTTP 状态码仅针对 `generate_204` 探测。
+在路由器上运行 `campusnet net-state -j`（等价于兼容包装 `sh /usr/libexec/net-state.sh -j`），查看 `state`、`code` 和数据来源。下表中的 HTTP 状态码仅针对 `generate_204` 探测。
 
 | 状态 | 常见结果 | 优先检查 |
 | --- | --- | --- |
@@ -86,9 +102,9 @@
 | `captive` | `302` 或 `200` | 线路有响应，可能需要认证。检查门户状态和登录日志 |
 | `curfew` | `000`，且门户仍应答 | 能认证但外网不通，常见于学校只放行认证服务器的时段。重登无用，等恢复；若白天持续出现，查校园网上游 |
 | `offline` | `000`、超时或 `noroute` | 检查网线、DHCP 地址和默认路由 |
-| `unknown` | 缺少探测库或配置 | 先检查依赖，暂时无法判断线路是否正常 |
+| `unknown` | 缺少探测配置 | 先检查 UCI 探测地址，暂时无法判断线路是否正常 |
 
-排查过去的故障可运行 `sh /usr/libexec/net-guardian.sh box report`，查看[看护脚本](scripts/net-guardian.sh)的黑匣子角色保留的最近一次快照和归档位置。重要归档请验证能否解压。
+排查过去的故障可运行 `sh /usr/libexec/net-guardian.sh box report`，查看[黑匣子角色](src/blackbox.rs)保留的最近一次快照和归档位置。重要归档请验证能否解压。
 
 ## 5. 常见问题
 

@@ -1,57 +1,65 @@
 # 目录树
 
-> **Rust 版说明**：本仓库是 `gh-campus-network` 的 Rust 版。全部功能用 Rust（std-only）重写为单二进制 `campusnet`，源码位于 `src/`，通过 `Cargo.toml` 与 `scripts/build-router.sh` 构建；除此之外，本说明文档正文与 sh 版仓库保持一致。
+> **Rust 版说明**：本仓库是 `gh-campus-network` 的 Rust 版。全部功能用 Rust（std-only）重写为单二进制 `campusnet`，源码位于 `src/`，通过 `Cargo.toml` 与 `scripts/build-router.sh` 构建；路由器上的 `/usr/libexec/*.sh`、`/etc/init.d/*`、`/etc/*.dsh` 均由 `campusnet install` 生成（下称兼容包装），仓库里没有对应的 `.sh` 源文件。
 
 [返回项目首页](README.md) · [历史变更记录](CHANGELOG.md)
 
 ```
-campus-network/
-├── README.md                      # 项目概览、整体架构和断网排查
+campus-network-rust/
+├── README.md                      # 项目概览、整体架构、构建与断网排查
 ├── CHANGELOG.md                   # 历史变更记录
-├── AGENTS.md                      # AGENT 贡献纪律（文档脱敏 / 语言 / 提交规范）
+├── AGENTS.md                      # AGENT 贡献纪律（文档脱敏 / 语言 / 提交规范 / Rust 构建纪律）
 ├── TREE.md                        # 目录树（本文）
 ├── SKILL.md                       # 可执行手册（部署命令 / 验证 / 回滚 / 纪律）
 ├── LICENSE / LICENSE.zh-CN.md     # PolyForm Noncommercial 1.0.0（禁止商用）
 ├── NOTICE                         # 作者保留商业权利 + 权利不继承
-├── .gitignore / .gitattributes    # 排除凭据与产物 / 强制 LF（脚本带 CRLF 到路由器跑不起来）
-├── .github/workflows/privacy.yml  # 提交和合并请求的隐私检查
+├── Cargo.toml / Cargo.lock        # 包配置（Rust edition 2024，std-only，无第三方依赖）
+├── .gitignore / .gitattributes    # 排除凭据与产物 / 强制 LF（兼容包装带 CRLF 到路由器跑不起来）
+├── .github/
+│   ├── CODEOWNERS                 # 隐私门禁相关文件（.github、tools/privacy-*、src/privacy.rs）的所有者
+│   └── workflows/
+│       ├── privacy.yml            # 提交和合并请求的隐私检查（campusnet privacy-audit + 历史扫描）
+│       └── checks.yml             # 代码正确性检查（cargo build / test 阻塞；fmt / clippy 仅提示）
+├── src/                           # 全部 Rust 源码；campusnet <子命令> 入口在 main.rs
+│   ├── main.rs                    # 入口与子命令分发（也按 argv[0] 兼容旧脚本名）
+│   ├── util.rs                    # 公共函数：命令执行、UCI、IP/路由、心跳、真随机区间（拒绝采样）
+│   ├── installer.rs               # install / install-monitor：装二进制、生成兼容包装与配置
+│   ├── openwrt.rs                 # 兼容包装、init 脚本与 fw3 钩子（*.dsh）的内容
+│   ├── langate.rs                 # LAN 外发阻断规则、短期许可与面板自检（lan-gate）
+│   ├── netstate.rs                # 出口探测（wan-probe）与"有网/没网"五态判定（net-state）
+│   ├── drcom.rs                   # 认证保活（campus-drcom，每轮重读配置，改密码无需重启）
+│   ├── guard.rs                   # net-guardian guard：出口看门狗
+│   ├── disguise.rs                # net-guardian gate：伪装闸门
+│   ├── blackbox.rs                # net-guardian box：断网黑匣子
+│   ├── watchdog.rs                # net-guardian check：进程看门狗
+│   ├── diag.rs                    # diag-log：断网取证采样器（30±10s 一行，定位完就停）
+│   ├── bootorder.rs               # boot-order：开机顺序唯一出处（幂等，UA3F 升级后重跑）
+│   ├── edgedns.rs                 # edge-dns：DNS 钉住（评分 + 多 A）
+│   ├── monitor.rs                 # monitor-daemon / monitor-health / monitor-cgi / monitor-jump
+│   ├── ca.rs                      # distrust-ca：按关键字撤销某个 CA（重建 bundle，自动备份）
+│   ├── privacy.rs                 # privacy-audit / privacy-check：隐私自检与本地黑名单扫描
+│   └── webui.rs                   # 把 assets/ 下的页面编进二进制（campusnet webui 输出）
+├── assets/
+│   ├── index.html                 # 状态面板首页（内嵌到二进制，install-monitor 写到 /www/monitor/）
+│   ├── detail.html                # DNS 钉住详情页
+│   └── local-toolbox.html         # 本地工具箱（生成 WiFi 密码 / 查真实 UA，浏览器直接开）
 ├── scripts/
-│   ├── campus-drcom.sh / .init    # 认证保活（每轮重读配置，改密码无需重启）
-│   ├── net-guardian.sh            # 看护脚本一个文件四个角色：guard（出口看门狗）/ gate（伪装闸门）/ box（黑匣子）/ check（进程看门狗）
-│   ├── net-lib.sh                 # 公共库：接口设备/网关/IPv4、心跳、真随机区间、探测兜底（各脚本 source）
-│   ├── guardian-guard.init        # 出口看门狗服务（START=95）
-│   ├── guardian-gate.init         # 伪装闸门服务（START=40，含跳转实例 jump）
-│   ├── guardian-gate.dsh          # fw3 include：重载后重建阻断规则，等待重新验证
-│   ├── guardian-box.init          # 断网黑匣子服务（出错时抓现场，可归档到大盘）
-│   ├── guardian-check.init        # 开机 75s 补一轮进程看门狗（cron 要等开机后 0–5 分钟）
-│   ├── lan-gate.sh                # LAN 外发阻断规则、短期许可与面板自检
-│   ├── monitor-jump.sh            # 独立本地站点的 HTTP 302 跳转 CGI
-│   ├── wan-probe.sh               # 出口探测库：地址来源、主备顺序、结果共享
-│   ├── net-state.sh               # "有网/没网"五态判定（online/captive/curfew/offline/unknown），所有模块共用
-│   ├── boot-order.sh              # 开机顺序唯一出处（幂等，UA3F 升级后重跑）
-│   ├── diag-log.sh / .init        # 可选：断网取证采样器（30±10s 一行，定位完就停）
-│   ├── urandom.sh                 # 真随机节拍（/dev/urandom + 拒绝采样，无取模偏置）
-│   ├── edge-dns.sh                # DNS 钉住（评分 + 多 A）：域名钉到"当前可用"的边缘 IP，向面板上报钉住状态
-│   ├── edge-dns.conf.example      # 候选 IP 配置样例（host|探测URL|候选IP|测速URL）
-│   ├── edge-dns.env.example       # 路径、池、节拍等可调环境变量样例
-│   ├── wifi24off.init             # 关 2.4G AP（等 ra0 出现再 down）
-│   ├── apbridge.init              # 开机把 ra0 挪进 br-campus（一次性任务）
-│   ├── firewall.dsh               # 封 Teredo
-│   ├── portal-block.dsh           # 门户流量在 UA3F 之前 RETURN，交给 FORWARD 的 REJECT
-│   ├── local-toolbox.html         # 本地工具箱（生成 WiFi 密码 / 查真实 UA，浏览器直接开）
-│   └── install.sh                 # 一键安装（默认不切换出口）
-├── monitor/                       # 状态面板（shell + uhttpd CGI）
-│   ├── monitor-daemon / monitor.init / cgi-monitor / index.html / install.sh
-│   └── monitor-health.sh          # "为什么没网"的唯一判定处（面板横幅 + 手工排查共用）
+│   ├── build-router.sh            # 交叉编译到 aarch64 musl 静态二进制（bin/campusnet-aarch64_*）
+│   ├── edge-dns.conf.example      # 候选 IP 配置样例（域名|探测URL|候选IP|测速URL）
+│   └── edge-dns.env.example       # 路径、池、节拍等可调环境变量样例（变量名与默认值清单）
 ├── reference/
 │   ├── portal-protocol.md         # 门户协议与抓包证据
-│   ├── net-state.md               # "有网/没网"的口径：五态理由、判据顺序、新增模块怎么写
-│   ├── probe-cadence.md           # 探测节拍实测：路由器各脚本的真实间隔 + 小米设备的行为
+│   ├── net-state.md               # "有网/没网"的口径：五态理由、判据顺序、调用方式
+│   ├── probe-cadence.md           # 探测节拍实测：各模块的真实间隔 + 小米设备的行为
 │   └── edge-dns.md                # DNS 钉住：判定方法、评分/池规则、客户端侧坑、故障注入与回滚
 └── tools/
-    ├── privacy-audit.py           # 发布前自检：手机号/MAC/内网IP/口令/令牌/私钥/身份证/本地路径
-    ├── privacy-check.sh           # 用本机 .privacy-terms 黑名单扫暂存区 + 全部历史
     ├── privacy-patterns.txt       # 隐私检查的匹配规则
-    ├── privacy-allowlist.txt      # 允许的「基础设施地址」清单
-    └── distrust-ca.sh             # 按关键字撤销某个 CA（重建 bundle，自动备份）
+    └── privacy-allowlist.txt      # 允许的「基础设施地址」清单
 ```
+
+安装后路由器上的位置（由 `campusnet install` / `campusnet install-monitor` 生成，均为兼容包装）：
+
+- `/usr/bin/campusnet`：唯一的二进制。
+- `/usr/libexec/*.sh`、`/usr/sbin/monitor-daemon`、`/www/cgi-bin/monitor*`：`exec /usr/bin/campusnet <子命令>` 的薄包装。
+- `/etc/init.d/{campus-drcom,guardian-guard,guardian-gate,guardian-box,guardian-check,diag-log,monitor,apbridge,wifi24off}`：procd 服务脚本。
+- `/etc/{firewall.dsh,portal-block.dsh,guardian-gate.dsh}`：`fw3` include 脚本。
