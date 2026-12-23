@@ -5,11 +5,11 @@ use std::time::Duration;
 use crate::util::*;
 use crate::langate::{self, Gate};
 
-pub const HB_PATH: &str = "/tmp/disguise-gate.hb";
-pub const STATE_PATH: &str = "/tmp/disguise-gate.state";
-pub const LOCK_DIR: &str = "/tmp/disguise-gate.lock";
-pub const RESTORE_STAMP: &str = "/tmp/disguise-gate.restored";
-pub const FUNC_OUT: &str = "/tmp/disguise-gate.func";
+pub const HB_PATH: &str = "/tmp/guardian-gate.hb";
+pub const STATE_PATH: &str = "/tmp/guardian-gate.state";
+pub const LOCK_DIR: &str = "/tmp/guardian-gate.lock";
+pub const RESTORE_STAMP: &str = "/tmp/guardian-gate.restored";
+pub const FUNC_OUT: &str = "/tmp/guardian-gate.func";
 
 #[derive(Clone)]
 pub struct Config { pub port: i32, pub interval: i32, pub func_every: i32, pub func_url: String, pub snap: String, pub func_enabled: bool }
@@ -17,11 +17,11 @@ impl Config {
     pub fn load() -> Self {
         let envint = |name: &str, def: i32| env::var(name).ok().filter(|v| !v.is_empty()).map(|v| num(&v, def as i64) as i32).unwrap_or(def);
         let mut c = Config {
-            port: envint("DISGUISE_GATE_PORT", 1080), interval: envint("DISGUISE_GATE_INTERVAL", 15),
-            func_every: envint("DISGUISE_GATE_FUNC_EVERY", 300),
-            func_url: env::var("DISGUISE_GATE_FUNC_URL").unwrap_or_default(),
-            snap: env::var("DISGUISE_GATE_SNAP").unwrap_or_default(),
-            func_enabled: env::var("DISGUISE_GATE_FUNC").map(|v| v == "1").unwrap_or(false),
+            port: envint("GUARDIAN_GATE_PORT", 1080), interval: envint("GUARDIAN_GATE_INTERVAL", 15),
+            func_every: envint("GUARDIAN_GATE_FUNC_EVERY", 300),
+            func_url: env::var("GUARDIAN_GATE_FUNC_URL").unwrap_or_default(),
+            snap: env::var("GUARDIAN_GATE_SNAP").unwrap_or_default(),
+            func_enabled: env::var("GUARDIAN_GATE_FUNC").map(|v| v == "1").unwrap_or(false),
         };
         if c.func_url.is_empty() { c.func_url = "http://ua-check.stagoh.com/".into(); }
         if c.snap.is_empty() { c.snap = "/etc/ua3f.mangle.snapshot".into(); }
@@ -30,7 +30,7 @@ impl Config {
 }
 
 pub struct Disguise { pub cfg: Config, pub lg: Gate, pub v_proc: i32, pub v_pre: i32, pub v_out: i32, pub v_tp: i32, pub v_port: i32 }
-fn logf(msg: &str) { log_syslog("disguise-gate", msg); }
+fn logf(msg: &str) { log_syslog("guardian-gate", msg); }
 fn beat() { let _ = write_file(HB_PATH, &format!("{}\n", now_unix())); }
 
 pub fn listen_on_port(port: i32) -> bool {
@@ -61,7 +61,7 @@ impl Disguise {
     pub fn new(cfg: Config) -> Self { Disguise { cfg, lg: Gate::default(), v_proc: 0, v_pre: 0, v_out: 0, v_tp: 0, v_port: 0 } }
     pub fn verify(&mut self) -> bool {
         self.v_proc = if !pidof("ua3f").is_empty() { 1 } else { 0 };
-        let m = run_stdout("iptables", &["-t", "mangle", "-S"]).0;
+        let m = langate::iptables(&["-t", "mangle", "-S"]).0;
         self.v_pre = 0; self.v_out = 0;
         for line in m.lines() {
             if line.starts_with("-A PREROUTING ") && line.ends_with("-j UA3F") { self.v_pre = 1; }
@@ -82,14 +82,14 @@ impl Disguise {
     }
     pub fn snapshot_take(&self) {
         let mut parts: Vec<String> = Vec::new();
-        let (o1, _) = run_stdout("iptables", &["-t", "mangle", "-S", "UA3F"]);
+        let (o1, _) = langate::iptables(&["-t", "mangle", "-S", "UA3F"]);
         if !o1.is_empty() { parts.push(o1.trim_end_matches('\n').to_string()); }
-        let (o2, _) = run_stdout("iptables", &["-t", "mangle", "-S", "UA3F_OUTPUT"]);
+        let (o2, _) = langate::iptables(&["-t", "mangle", "-S", "UA3F_OUTPUT"]);
         if !o2.is_empty() { parts.push(o2.trim_end_matches('\n').to_string()); }
-        let (o3, _) = run_stdout("iptables", &["-t", "mangle", "-S", "PREROUTING"]);
+        let (o3, _) = langate::iptables(&["-t", "mangle", "-S", "PREROUTING"]);
         let pre: Vec<&str> = o3.lines().filter(|l| l.ends_with("-j UA3F")).collect();
         if !pre.is_empty() { parts.push(pre.join("\n")); }
-        let (o4, _) = run_stdout("iptables", &["-t", "mangle", "-S", "OUTPUT"]);
+        let (o4, _) = langate::iptables(&["-t", "mangle", "-S", "OUTPUT"]);
         let out: Vec<&str> = o4.lines().filter(|l| l.ends_with("-j UA3F_OUTPUT")).collect();
         if out.is_empty() { return; }
         parts.push(out.join("\n"));
@@ -122,14 +122,37 @@ impl Disguise {
         }
         if !has_lan || !has_skip { return false; }
         let Ok(data) = fs::read_to_string(&self.cfg.snap) else { return false; };
+        // 回放前先清空两条链与 PREROUTING / OUTPUT 上的旧跳转，避免重复规则越堆越多
+        let _ = langate::iptables(&["-t", "mangle", "-F", "UA3F"]);
+        let _ = langate::iptables(&["-t", "mangle", "-F", "UA3F_OUTPUT"]);
+        let (pre, _) = langate::iptables(&["-t", "mangle", "-S", "PREROUTING"]);
+        for line in pre.lines() {
+            if let Some(rest) = line.strip_prefix("-A PREROUTING ") {
+                if rest.ends_with("-j UA3F") {
+                    let mut args: Vec<&str> = vec!["-t", "mangle", "-D", "PREROUTING"];
+                    args.extend(rest.split_whitespace());
+                    if args.len() > 4 { let _ = langate::iptables(&args); }
+                }
+            }
+        }
+        let (out, _) = langate::iptables(&["-t", "mangle", "-S", "OUTPUT"]);
+        for line in out.lines() {
+            if let Some(rest) = line.strip_prefix("-A OUTPUT ") {
+                if rest.ends_with("-j UA3F_OUTPUT") {
+                    let mut args: Vec<&str> = vec!["-t", "mangle", "-D", "OUTPUT"];
+                    args.extend(rest.split_whitespace());
+                    if args.len() > 4 { let _ = langate::iptables(&args); }
+                }
+            }
+        }
         for line in data.lines() {
             if let Some(name) = line.strip_prefix("-N ") {
-                let _ = run_stdout("iptables", &["-t", "mangle", "-N", name.trim()]);
+                let _ = langate::iptables(&["-t", "mangle", "-N", name.trim()]);
             } else if line.starts_with("-A ") {
                 let toks = shell_split(line);
                 let mut args: Vec<&str> = vec!["-t", "mangle"];
                 args.extend(toks.iter().map(|s| s.as_str()));
-                let _ = run_stdout("iptables", &args);
+                let _ = langate::iptables(&args);
             }
         }
         true
@@ -277,9 +300,8 @@ pub fn run(args: &[String]) -> i32 {
         Some("arm") => { if arm() { 0 } else { 1 } }
         Some("check") => { let mut lg = Gate::default(); lg.lan(); if lg.lan() && lg.check() { 0 } else { 1 } }
         Some("status") => { print!("{}", d.status()); 0 }
-        Some("once") => { let do_func = args.get(1).map(|s| !s.is_empty() && s != "0").unwrap_or(false); if d.evaluate(do_func) == 1 { 0 } else { 1 } }
         Some("run") | Some("") | None => d.run(),
-        _ => { eprintln!("usage: disguise-gate [run|arm|check|once|status]"); 1 }
+        _ => { eprintln!("usage: net-guardian.sh gate [run|arm|check|status]"); 1 }
     }
 }
 

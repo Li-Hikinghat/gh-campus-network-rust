@@ -1,5 +1,6 @@
 use std::fs::{self, File, OpenOptions};
 use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::Duration;
@@ -87,8 +88,114 @@ fn install_binary() -> Result<(), String> {
     Ok(())
 }
 fn guard_running() -> bool {
-    let out = run_stdout("ubus", &["call", "service", "list", "{\"name\":\"campus-guard\"}"]).0;
+    let out = run_stdout("ubus", &["call", "service", "list", "{\"name\":\"guardian-guard\"}"]).0;
     out.contains("\"running\": true") || out.contains("\"running\":true")
+}
+
+fn move_once(src: &str, dst: &str) {
+    if Path::new(src).is_file() && !Path::new(dst).exists() {
+        if fs::rename(src, dst).is_ok() { println!("  已迁移 {} -> {}", src, dst); }
+    }
+}
+
+// 旧看护服务与数据迁移：四个看门狗合并改名后，升级时停旧服务、搬数据、改配置键、删旧文件。
+fn migrate_legacy() {
+    say("迁移旧看护服务（四个看门狗已合并改名）");
+    for old in ["disguise-gate", "campus-guard", "wb-blackbox", "probe-watchdog"] {
+        let init = format!("/etc/init.d/{}", old);
+        if is_executable(&init) {
+            let _ = run_stdout(&init, &["stop"]);
+            let _ = run_stdout(&init, &["disable"]);
+            let _ = fs::remove_file(&init);
+            println!("  已停用并删除 {}", init);
+        }
+        let _ = fs::remove_file(format!("/usr/libexec/{}.sh", old));
+        if let Ok(rd) = fs::read_dir("/etc/rc.d") {
+            for e in rd.flatten() {
+                let n = e.file_name().to_string_lossy().into_owned();
+                if n.contains(old) { let _ = fs::remove_file(e.path()); }
+            }
+        }
+    }
+    if uci_get("firewall.disguise_gate").is_some() {
+        if run_stdout("uci", &["-q", "delete", "firewall.disguise_gate"]).1 && uci_commit_ok("firewall") {
+            println!("  已删除旧的 firewall.disguise_gate include");
+        }
+    }
+    let _ = fs::remove_file("/etc/disguise-gate.dsh");
+
+    // 数据与配置改名：只在新名字不存在时搬，避免覆盖已有内容
+    if is_dir("/overlay/wb-blackbox") && !exists("/overlay/guardian-box") {
+        if fs::rename("/overlay/wb-blackbox", "/overlay/guardian-box").is_ok() {
+            println!("  已迁移 /overlay/wb-blackbox -> /overlay/guardian-box");
+        }
+    }
+    move_once("/etc/wb-blackbox.conf", "/etc/guardian-box.conf");
+    move_once("/etc/wb-blackbox.heal", "/etc/guardian-box.heal");
+    move_once("/etc/probe-watchdog.conf", "/etc/guardian-check.conf");
+    // 旧配置键没有角色前缀，改名后会被新程序忽略，这里一并改成 BOX_*
+    if Path::new("/etc/guardian-box.conf").is_file() {
+        if let Ok(old) = fs::read_to_string("/etc/guardian-box.conf") {
+            let mut new_lines: Vec<String> = Vec::new();
+            for line in old.lines() {
+                let mut l = line.to_string();
+                for (k, nk) in [("ARCHIVE_BASE=", "BOX_ARCHIVE_BASE="), ("INTERVAL=", "BOX_INTERVAL="), ("TAIL_LINES=", "BOX_TAIL_LINES="), ("WARMUP=", "BOX_WARMUP="), ("SNAP_COOLDOWN=", "BOX_SNAP_COOLDOWN="), ("MIN_DISK_KB=", "BOX_MIN_DISK_KB="), ("QUOTA_PCT=", "BOX_QUOTA_PCT=")] {
+                    if l.starts_with(k) { l = format!("{}{}", nk, &l[k.len()..]); break; }
+                }
+                if l == "HEAL_FLAG=/etc/wb-blackbox.heal" { l = "BOX_HEAL_FLAG=/etc/guardian-box.heal".into(); }
+                else if l.starts_with("HEAL_FLAG=") { l = format!("BOX_HEAL_FLAG={}", &l["HEAL_FLAG=".len()..]); }
+                new_lines.push(l);
+            }
+            let mut text = new_lines.join("\n");
+            if old.ends_with('\n') { text.push('\n'); }
+            let _ = fs::write("/etc/guardian-box.conf", text.as_bytes());
+        }
+    }
+    if uci_get("campus-drcom.main.auth_dir").map(|s| s.trim().to_string()).unwrap_or_default() == "/overlay/wb-blackbox/auth" {
+        if uci_set_ok("campus-drcom.main.auth_dir=/overlay/guardian-box/auth") && uci_commit_ok("campus-drcom") {
+            println!("  已更新 campus-drcom 的留档目录");
+        }
+    }
+    // 归档目录与归档文件名跟着改名（电脑上看到的名字也一起换）
+    let mut archive_base = String::new();
+    if let Ok(data) = fs::read_to_string("/etc/guardian-box.conf") {
+        for line in data.lines() {
+            if let Some(v) = line.strip_prefix("BOX_ARCHIVE_BASE=") { archive_base = v.trim().trim_matches(|c| c == '"' || c == '\'').to_string(); }
+        }
+    }
+    if !archive_base.is_empty() {
+        let old_dir = format!("{}/wb-blackbox", archive_base);
+        let new_dir = format!("{}/guardian-box", archive_base);
+        if is_dir(&old_dir) && !is_dir(&new_dir) {
+            if fs::rename(&old_dir, &new_dir).is_ok() { println!("  已迁移归档目录 {} -> {}", old_dir, new_dir); }
+        }
+        if is_dir(&new_dir) {
+            if let Ok(rd) = fs::read_dir(&new_dir) {
+                for e in rd.flatten() {
+                    let name = e.file_name().to_string_lossy().into_owned();
+                    if let Some(rest) = name.strip_prefix("wb-blackbox-") {
+                        let dst = format!("{}/guardian-box-{}", new_dir, rest);
+                        if !Path::new(&dst).exists() { let _ = fs::rename(e.path(), dst); }
+                    }
+                }
+            }
+            let latest = format!("{}/latest.txt", new_dir);
+            if let Ok(t) = fs::read_to_string(&latest) {
+                let _ = fs::write(&latest, t.replace("wb-blackbox-", "guardian-box-").as_bytes());
+            }
+            println!("  已改名归档文件");
+        }
+    }
+    // /tmp 里的旧心跳、旧状态、旧锁：改名后没人再读，留着只会误导排查
+    if let Ok(rd) = fs::read_dir("/tmp") {
+        for e in rd.flatten() {
+            let n = e.file_name().to_string_lossy().into_owned();
+            if n.starts_with("campus-guard.") || n.starts_with("wb-blackbox.") || n.starts_with("disguise-gate.") || n.starts_with("probe-watchdog.") {
+                let p = e.path();
+                if p.is_dir() { let _ = fs::remove_dir_all(&p); } else { let _ = fs::remove_file(&p); }
+            }
+        }
+    }
 }
 fn gate_ready(lg: &mut langate::Gate) -> bool {
     lg.lan() && lg.check()
@@ -113,7 +220,7 @@ fn rollback_switch(old_metric: &Option<String>, old_default: &Option<String>, ro
         }
     }
     if !guard_was_running {
-        if !run_stdout("/etc/init.d/campus-guard", &["stop"]).1 {
+        if !run_stdout("/etc/init.d/guardian-guard", &["stop"]).1 {
             eprintln!("  !! 停止看门狗失败");
         }
     }
@@ -188,11 +295,13 @@ pub fn install(args: &[String]) -> i32 {
     assets.extend(openwrt::init_scripts());
     if openwrt::install_assets(&assets, true, false) != 0 { return die("安装脚本失败"); }
 
+    migrate_legacy();
+
     say("先阻断 LAN 外发，保留路由器认证和 LAN 管理");
     if let Err(e) = write_file(langate::HOLD_FILE, "") { return die(&format!("无法暂停放行: {}", e)); }
     if !lg.arm() { return die("无法建立 LAN 阻断规则，请先断开校园出口并检查防火墙依赖"); }
     let mut fw_ok = true;
-    for (k, v) in [("firewall.disguise_gate", "include"), ("firewall.disguise_gate.type", "script"), ("firewall.disguise_gate.path", "/etc/disguise-gate.dsh"), ("firewall.disguise_gate.enabled", "1"), ("firewall.disguise_gate.reload", "1")] {
+    for (k, v) in [("firewall.guardian_gate", "include"), ("firewall.guardian_gate.type", "script"), ("firewall.guardian_gate.path", "/etc/guardian-gate.dsh"), ("firewall.guardian_gate.enabled", "1"), ("firewall.guardian_gate.reload", "1")] {
         if !uci_set_ok(&format!("{}={}", k, v)) { fw_ok = false; break; }
     }
     if !fw_ok || !uci_commit_ok("firewall") { return die("无法保存 LAN 阻断规则"); }
@@ -224,7 +333,7 @@ pub fn install(args: &[String]) -> i32 {
         for l in show.lines() { println!("    {}", l); }
     }
     println!("  改地址：uci set wan-probe.main.check_url='http://…/generate_204'; uci commit wan-probe");
-    println!("  改完要 /etc/init.d/campus-guard restart（长驻脚本启动时只读一次）");
+    println!("  改完要 /etc/init.d/guardian-guard restart（长驻脚本启动时只读一次）");
 
     if new_campus {
         say("新建 campus 接口（不接收默认路由）");
@@ -319,7 +428,7 @@ pub fn install(args: &[String]) -> i32 {
         if !lg.arm() { return die("LAN 阻断规则缺失，请断开校园出口并检查防火墙"); }
         return die("重载后阻断规则缺失，已重新阻断，请检查 fw3 include");
     }
-    if !run_stdout("/etc/init.d/disguise-gate", &["enable"]).1 || !run_stdout("/etc/init.d/disguise-gate", &["restart"]).1 {
+    if !run_stdout("/etc/init.d/guardian-gate", &["enable"]).1 || !run_stdout("/etc/init.d/guardian-gate", &["restart"]).1 {
         return die("启动闸门失败");
     }
     println!("  LAN 外发暂停，等待安装完成后重新确认校园口认证和本机处理状态");
@@ -332,32 +441,30 @@ pub fn install(args: &[String]) -> i32 {
     if dr_running { println!("  campus-drcom: running"); } else { println!("  campus-drcom: NOT running"); }
 
     say("启动黑匣子（只读采样，不动网络）");
-    let _ = run_stdout("/etc/init.d/wb-blackbox", &["enable"]);
-    let _ = run_stdout("/etc/init.d/wb-blackbox", &["restart"]);
+    let _ = run_stdout("/etc/init.d/guardian-box", &["enable"]);
+    let _ = run_stdout("/etc/init.d/guardian-box", &["restart"]);
     thread::sleep(Duration::from_secs(2));
-    let (_, bb_running) = run_stdout("pgrep", &["-f", "campusnet wb-blackbox"]);
-    if bb_running { println!("  wb-blackbox: running"); } else { println!("  wb-blackbox: NOT running"); }
-    println!("  看现场: sh /usr/libexec/wb-blackbox.sh report");
+    let (_, bb_running) = run_stdout("pgrep", &["-f", "campusnet net-guardian box"]);
+    if bb_running { println!("  guardian-box: running"); } else { println!("  guardian-box: NOT running"); }
+    println!("  看现场: sh /usr/libexec/net-guardian.sh box report");
 
     say("装探针看门狗（cron 每 5 分钟 + 开机 75s 补一轮）");
-    let cron_wd = "*/5 * * * * /usr/libexec/probe-watchdog.sh";
-    let cron_gate = "* * * * * /usr/libexec/disguise-gate.sh once";
+    let cron_wd = "*/5 * * * * /usr/libexec/net-guardian.sh check";
     let cur = run_stdout("crontab", &["-l"]).0;
-    let mut lines: Vec<String> = cur.lines().filter(|l| !l.contains("probe-watchdog.sh") && !l.contains("disguise-gate.sh")).map(|s| s.to_string()).collect();
+    let mut lines: Vec<String> = cur.lines().filter(|l| !l.contains("probe-watchdog.sh") && !l.contains("disguise-gate.sh") && !l.contains("net-guardian.sh")).map(|s| s.to_string()).collect();
     lines.push(cron_wd.to_string());
-    lines.push(cron_gate.to_string());
     let tmp_cron = format!("/tmp/campusnet-cron.{}", std::process::id());
     if fs::write(&tmp_cron, lines.join("\n") + "\n").is_ok() { let _ = run_stdout("crontab", &[&tmp_cron]); }
     let _ = fs::remove_file(&tmp_cron);
     let cron_now = run_stdout("crontab", &["-l"]).0;
-    if cron_now.contains("probe-watchdog.sh") {
-        println!("  已写入 crontab（看门狗 5min / 闸门自检 1min）");
+    if cron_now.contains("net-guardian.sh check") {
+        println!("  已写入 crontab（看门狗 5min）");
     } else {
         println!("  !! crontab 写入失败，看门狗不会自动跑");
     }
-    let _ = run_stdout("/etc/init.d/probe-watchdog", &["enable"]);
-    println!("  看管对象：campus-guard / diag-log / wb-blackbox / campus-drcom / disguise-gate");
-    println!("  手工查一轮: sh /usr/libexec/probe-watchdog.sh -v");
+    let _ = run_stdout("/etc/init.d/guardian-check", &["enable"]);
+    println!("  看管对象：guardian-guard / diag-log / guardian-box / campus-drcom / guardian-gate");
+    println!("  手工查一轮: sh /usr/libexec/net-guardian.sh check -v");
 
     say("认证结果");
     let logs = run_stdout("logread", &[]).0;
@@ -383,7 +490,7 @@ pub fn install(args: &[String]) -> i32 {
         let guard_was_running = guard_running();
         let mut route_changed = false;
         let attempt = (|| -> Result<(), String> {
-            if !run_stdout("/etc/init.d/campus-guard", &["restart"]).1 { return Err("看门狗启动失败，取消切换".into()); }
+            if !run_stdout("/etc/init.d/guardian-guard", &["restart"]).1 { return Err("看门狗启动失败，取消切换".into()); }
             thread::sleep(Duration::from_secs(3));
             if !guard_running() { return Err("看门狗未运行，取消切换".into()); }
             if !gate_ready(&mut lg) { return Err("LAN 阻断规则缺失，取消切换".into()); }
@@ -405,7 +512,7 @@ pub fn install(args: &[String]) -> i32 {
             }
             if !guard_running() { return Err("看门狗已退出".into()); }
             if !gate_ready(&mut lg) { return Err("LAN 阻断规则缺失，取消切换".into()); }
-            if !run_stdout("/etc/init.d/campus-guard", &["enable"]).1 { return Err("看门狗自启设置失败".into()); }
+            if !run_stdout("/etc/init.d/guardian-guard", &["enable"]).1 { return Err("看门狗自启设置失败".into()); }
             Ok(())
         })();
         if let Err(e) = attempt {
@@ -414,7 +521,7 @@ pub fn install(args: &[String]) -> i32 {
         }
         println!("  切换成功，默认出口为 {}", iface);
     } else {
-        if !run_stdout("/etc/init.d/campus-guard", &["enable"]).1 || !run_stdout("/etc/init.d/campus-guard", &["restart"]).1 {
+        if !run_stdout("/etc/init.d/guardian-guard", &["enable"]).1 || !run_stdout("/etc/init.d/guardian-guard", &["restart"]).1 {
             return die("看门狗启动失败");
         }
         thread::sleep(Duration::from_secs(3));
@@ -432,9 +539,9 @@ pub fn install(args: &[String]) -> i32 {
     let _ = bootorder::run(false);
 
     say("完成");
-    println!("  日志: logread | grep -E 'campus-drcom|campus-guard|disguise-gate'");
+    println!("  日志: logread | grep -E 'campus-drcom|guardian-guard|guardian-gate'");
     println!("  网络配置备份: /etc/config/network.bak.{}（手动回滚前请确认原线路仍可用）", ts);
-    println!("  查看认证和转发状态: sh /usr/libexec/disguise-gate.sh status");
+    println!("  查看认证和转发状态: sh /usr/libexec/net-guardian.sh gate status");
     println!("  未认证时只在面板可用时引导普通 HTTP 到 /monitor/，否则丢弃 LAN 外发。");
     0
 }
@@ -461,10 +568,10 @@ pub fn monitor_install() -> i32 {
     if openwrt::install_assets(&all, true, false) != 0 { eprintln!("安装文件失败"); return 1; }
     println!("== 启动并开机自启 ==");
     let _ = run_stdout("/etc/init.d/monitor", &["enable"]); let _ = run_stdout("/etc/init.d/monitor", &["restart"]); thread::sleep(Duration::from_secs(3));
-    let svc = run_stdout("ubus", &["call", "service", "list", "{\"name\":\"disguise-gate\"}"]).0;
+    let svc = run_stdout("ubus", &["call", "service", "list", "{\"name\":\"guardian-gate\"}"]).0;
     let running = svc.contains("\"running\": true") || svc.contains("\"running\":true");
-    if is_executable("/usr/libexec/monitor-jump/jump") && is_executable("/etc/init.d/disguise-gate") && running {
-        let _ = run_stdout("/etc/init.d/disguise-gate", &["reload"]);
+    if is_executable("/usr/libexec/monitor-jump/jump") && is_executable("/etc/init.d/guardian-gate") && running {
+        let _ = run_stdout("/etc/init.d/guardian-gate", &["reload"]);
     }
     println!("== 自检 ==");
     let pg = run_stdout("pgrep", &["-f", "monitor-daemon"]).0; let first = pg.split_whitespace().next().unwrap_or("");

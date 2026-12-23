@@ -9,8 +9,8 @@ use crate::util::*;
 use crate::{langate, netstate};
 
 pub const NAME: &str = "campus-drcom";
-pub const AUTH_DIR_DEFAULT: &str = "/overlay/wb-blackbox/auth";
-pub const AUTH_DIR_FALLBACK: &str = "/tmp/wb-blackbox-auth";
+pub const AUTH_DIR_DEFAULT: &str = "/overlay/guardian-box/auth";
+pub const AUTH_DIR_FALLBACK: &str = "/tmp/guardian-box-auth";
 pub const AUTH_KEEP: usize = 5;
 pub const LOCK_STALE: i64 = 180;
 

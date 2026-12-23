@@ -90,13 +90,14 @@ impl Gate {
         if table == "raw" { args.extend(["-m".into(), "addrtype".into(), "!".into(), "--dst-type".into(), "LOCAL,BROADCAST".into()]); }
         args.extend(["-m".into(), "comment".into(), "--comment".into(), "LAN_GATE_HOLD".into(), "-j".into(), "DROP".into()]);
         let av: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
-        run_stdout("iptables", &av).1
+        iptables(&av).1
     }
     fn insert(cmd: &str, table: &str, hook: &str, args: &[&str]) -> bool {
+        let run = |a: &[&str]| if cmd == "ip6tables" { ip6tables(a) } else { iptables(a) };
         let mut chk = vec!["-t", table, "-C", hook]; chk.extend_from_slice(args);
-        if run_stdout(cmd, &chk).1 { return true; }
+        if run(&chk).1 { return true; }
         let mut ins = vec!["-t", table, "-I", hook, "1"]; ins.extend_from_slice(args);
-        run_stdout(cmd, &ins).1
+        run(&ins).1
     }
     pub fn block(&self) -> bool {
         if !self.hold_rule("-C", "filter", "FORWARD") { if !self.hold_rule("-I", "filter", "FORWARD") { return false; } }
@@ -109,26 +110,26 @@ impl Gate {
         Gate::insert("ip6tables", "raw", "PREROUTING", &["-i", &self.iface, "!", "-d", "ff02::/16", "-m", "addrtype", "!", "--dst-type", "LOCAL", "-j", "DROP"])
     }
     fn chain(&self, table: &str, chain: &str) -> bool {
-        if !run_stdout("iptables", &["-t", table, "-N", chain]).1 {
-            if !run_stdout("iptables", &["-t", table, "-F", chain]).1 { return false; }
+        if !iptables(&["-t", table, "-N", chain]).1 {
+            if !iptables(&["-t", table, "-F", chain]).1 { return false; }
         }
         if table == "raw" {
-            if !run_stdout("iptables", &["-t", "raw", "-A", chain, "-m", "addrtype", "--dst-type", "LOCAL,BROADCAST", "-j", "RETURN"]).1 { return false; }
-            if !run_stdout("iptables", &["-t", "raw", "-A", chain, "-p", "tcp", "--dport", "80", "-m", "set", "!", "--match-set", AUTH_SET, "src", "-m", "set", "--match-set", PANEL_SET, "src", "-j", "RETURN"]).1 { return false; }
+            if !iptables(&["-t", "raw", "-A", chain, "-m", "addrtype", "--dst-type", "LOCAL,BROADCAST", "-j", "RETURN"]).1 { return false; }
+            if !iptables(&["-t", "raw", "-A", chain, "-p", "tcp", "--dport", "80", "-m", "set", "!", "--match-set", AUTH_SET, "src", "-m", "set", "--match-set", PANEL_SET, "src", "-j", "RETURN"]).1 { return false; }
         }
-        if !run_stdout("iptables", &["-t", table, "-A", chain, "-m", "set", "--match-set", AUTH_SET, "src", "-m", "set", "--match-set", READY_SET, "src", "-j", "RETURN"]).1 { return false; }
-        run_stdout("iptables", &["-t", table, "-A", chain, "-j", "DROP"]).1
+        if !iptables(&["-t", table, "-A", chain, "-m", "set", "--match-set", AUTH_SET, "src", "-m", "set", "--match-set", READY_SET, "src", "-j", "RETURN"]).1 { return false; }
+        iptables(&["-t", table, "-A", chain, "-j", "DROP"]).1
     }
     fn first(&self, table: &str, hook: &str, tag: &str, args: &[&str]) -> bool {
         let mut chk = vec!["-t", table, "-C", hook]; chk.extend_from_slice(args);
-        if run_stdout("iptables", &chk).1 {
-            let out = run_stdout("iptables", &["-t", table, "-S", hook, "1"]).0;
+        if iptables(&chk).1 {
+            let out = iptables(&["-t", table, "-S", hook, "1"]).0;
             if out.contains(tag) { return true; }
             let mut del = vec!["-t", table, "-D", hook]; del.extend_from_slice(args);
-            if !run_stdout("iptables", &del).1 { return false; }
+            if !iptables(&del).1 { return false; }
         }
         let mut ins = vec!["-t", table, "-I", hook, "1"]; ins.extend_from_slice(args);
-        run_stdout("iptables", &ins).1
+        iptables(&ins).1
     }
     pub fn redirect(&self) -> bool {
         let base = ["-i", &self.iface, "-p", "tcp", "--dport", "80", "-m", "addrtype", "!", "--dst-type", "LOCAL,BROADCAST", "-m", "set", "!", "--match-set", AUTH_SET, "src", "-m", "set", "--match-set", PANEL_SET, "src"];
@@ -139,14 +140,14 @@ impl Gate {
     }
     pub fn check(&self) -> bool {
         if is_dir("/proc/sys/net/ipv6") {
-            if !run_stdout("ip6tables", &["-C", "FORWARD", "-i", &self.iface, "-j", "DROP"]).1 { return false; }
-            if !run_stdout("ip6tables", &["-t", "raw", "-C", "PREROUTING", "-i", &self.iface, "!", "-d", "ff02::/16", "-m", "addrtype", "!", "--dst-type", "LOCAL", "-j", "DROP"]).1 { return false; }
+            if !ip6tables(&["-C", "FORWARD", "-i", &self.iface, "-j", "DROP"]).1 { return false; }
+            if !ip6tables(&["-t", "raw", "-C", "PREROUTING", "-i", &self.iface, "!", "-d", "ff02::/16", "-m", "addrtype", "!", "--dst-type", "LOCAL", "-j", "DROP"]).1 { return false; }
         }
-        if !run_stdout("iptables", &["-t", "raw", "-C", "PREROUTING", "-i", &self.iface, "-j", "LAN_GATE_IN"]).1 { return false; }
-        if !run_stdout("iptables", &["-t", "raw", "-C", "LAN_GATE_IN", "-j", "DROP"]).1 { return false; }
-        if !run_stdout("iptables", &["-C", "FORWARD", "-i", &self.iface, "-j", "LAN_GATE_FWD"]).1 { return false; }
-        if !run_stdout("iptables", &["-C", "INPUT", "-i", &self.iface, "-m", "addrtype", "!", "--dst-type", "LOCAL,BROADCAST", "-j", "LAN_GATE_FWD"]).1 { return false; }
-        if !run_stdout("iptables", &["-C", "LAN_GATE_FWD", "-j", "DROP"]).1 { return false; }
+        if !iptables(&["-t", "raw", "-C", "PREROUTING", "-i", &self.iface, "-j", "LAN_GATE_IN"]).1 { return false; }
+        if !iptables(&["-t", "raw", "-C", "LAN_GATE_IN", "-j", "DROP"]).1 { return false; }
+        if !iptables(&["-C", "FORWARD", "-i", &self.iface, "-j", "LAN_GATE_FWD"]).1 { return false; }
+        if !iptables(&["-C", "INPUT", "-i", &self.iface, "-m", "addrtype", "!", "--dst-type", "LOCAL,BROADCAST", "-j", "LAN_GATE_FWD"]).1 { return false; }
+        if !iptables(&["-C", "LAN_GATE_FWD", "-j", "DROP"]).1 { return false; }
         if self.hold_rule("-C", "filter", "FORWARD") { return false; }
         if self.hold_rule("-C", "raw", "PREROUTING") { return false; }
         true
@@ -179,11 +180,11 @@ impl Gate {
         if exists(MONITOR_STOPPED) || self.ip.is_empty() { return false; }
         if !non_empty_file(MONITOR_INDEX) || !is_executable(MONITOR_CGI) || !non_empty_file(MONITOR_JSON) || !is_executable(MONITOR_JUMP) { return false; }
         let target = format!("http://{}/monitor/", self.ip);
-        match http_probe(&format!("http://{}/monitor/", self.ip)) {
+        match http_probe(&self.iface, &format!("http://{}/monitor/", self.ip)) {
             Some((_, 200, _)) => {}
             _ => return false,
         }
-        let body = match http_probe(&format!("http://{}/cgi-bin/monitor", self.ip)) { Some((b, code, _)) if code < 400 => b, _ => return false };
+        let body = match http_probe(&self.iface, &format!("http://{}/cgi-bin/monitor", self.ip)) { Some((b, code, _)) if code < 400 => b, _ => return false };
         let sample = match body.find("{\"t\":") { Some(pos) => {
             let rest = &body[pos..];
             let up_pos = match rest.find("\"up\":") { Some(p) => p + 5, None => return false };
@@ -195,7 +196,7 @@ impl Gate {
         if age < -1 || age > 10 { return false; }
         for path in ["/", "/generate_204"] {
             let url = format!("http://{}:{}{}", self.ip, GATE_PORT, path);
-            match http_probe(&url) {
+            match http_probe(&self.iface, &url) {
                 Some((_, 302, Some(redir))) if redir == target => {}
                 _ => return false,
             }
@@ -217,8 +218,19 @@ pub fn check_offload() -> bool {
 }
 fn read_epoch() -> String { read_trim(EPOCH_FILE).unwrap_or_default().trim().to_string() }
 
-fn http_probe(target: &str) -> Option<(String, i32, Option<String>)> {
-    let out = run_stdout("curl", &["-q", "-4", "--interface", "lo", "--noproxy", "*", "-s", "-m", "2", "-i", target]).0;
+pub fn iptables(args: &[&str]) -> (String, bool) {
+    let mut v = vec!["-w", "2"];
+    v.extend_from_slice(args);
+    run_stdout("iptables", &v)
+}
+pub fn ip6tables(args: &[&str]) -> (String, bool) {
+    let mut v = vec!["-w", "2"];
+    v.extend_from_slice(args);
+    run_stdout("ip6tables", &v)
+}
+
+fn http_probe(iface: &str, target: &str) -> Option<(String, i32, Option<String>)> {
+    let out = run_stdout("curl", &["-q", "-4", "--interface", iface, "--noproxy", "*", "-s", "-m", "2", "-i", target]).0;
     let (head, body) = match out.find("\r\n\r\n") { Some(i) => (&out[..i], &out[i+4..]), None => match out.find("\n\n") { Some(i) => (&out[..i], &out[i+2..]), None => (&out[..], "") } };
     let mut lines = head.lines();
     let first = lines.next().unwrap_or("");
@@ -256,7 +268,7 @@ pub fn check(args: &[String]) -> i32 {
     println!("campus-drcom enabled: {}", if enabled.is_empty() { "-" } else { &enabled });
     println!("flow_offloading: {}", if check_offload() { "off" } else { "ON" });
     if g.uplink().is_none() {
-        println!("! 默认路由不在校园口上（若刚断开，campus-guard 会在探测失败时关闭本机登录）");
+        println!("! 默认路由不在校园口上（若刚断开，guardian-guard 会在探测失败时关闭本机登录）");
     }
     if !no_restart && !rules {
         println!("请运行: lan-gate arm 重建 LAN 阻断规则");

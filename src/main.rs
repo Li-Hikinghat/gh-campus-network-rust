@@ -8,7 +8,8 @@ use util::*;
 fn argv0_map(name: &str) -> Option<&'static str> {
     Some(match name {
         "wan-probe.sh" => "wan-probe", "urandom.sh" => "urandom", "net-state.sh" => "net-state", "ns-state" => "net-state",
-        "campus-drcom.sh" => "campus-drcom", "campus-guard.sh" => "campus-guard", "disguise-gate.sh" => "disguise-gate",
+        "campus-drcom.sh" => "campus-drcom", "net-guardian.sh" => "net-guardian",
+        "campus-guard.sh" => "campus-guard", "disguise-gate.sh" => "disguise-gate",
         "edge-dns.sh" => "edge-dns", "wb-blackbox.sh" => "wb-blackbox", "probe-watchdog.sh" => "probe-watchdog",
         "diag-log.sh" => "diag-log", "boot-order.sh" => "boot-order", "lan-gate.sh" => "lan-gate",
         "monitor-daemon" => "monitor-daemon", "monitor-health.sh" => "monitor-health", "cgi-monitor" => "monitor-cgi",
@@ -19,7 +20,7 @@ fn argv0_map(name: &str) -> Option<&'static str> {
 fn usage() {
     eprintln!("usage: campusnet <command> [args]");
     eprintln!("commands:");
-    for c in ["net-state", "wan-probe", "urandom", "campus-drcom", "campus-guard", "disguise-gate", "edge-dns", "wb-blackbox", "probe-watchdog", "diag-log", "boot-order", "lan-gate", "monitor-daemon", "monitor-health", "monitor-cgi", "monitor-jump", "privacy-audit", "privacy-check", "distrust-ca", "install", "install-monitor", "apbridge", "wifi24off", "firewall-dsh", "portal-block-dsh", "disguise-gate-dsh", "webui"] { eprintln!("  {}", c); }
+    for c in ["net-state", "wan-probe", "urandom", "campus-drcom", "net-guardian", "edge-dns", "diag-log", "boot-order", "lan-gate", "monitor-daemon", "monitor-health", "monitor-cgi", "monitor-jump", "privacy-audit", "privacy-check", "distrust-ca", "install", "install-monitor", "apbridge", "wifi24off", "firewall-dsh", "portal-block-dsh", "guardian-gate-dsh", "webui"] { eprintln!("  {}", c); }
 }
 fn main() {
     let args_all: Vec<String> = env::args().collect();
@@ -100,29 +101,42 @@ fn cmd_lan_gate(args: &[String]) -> i32 {
         _ => { eprintln!("usage: lan-gate [ip|revoke|flush|check|arm|authorized]"); 1 }
     }
 }
+fn cmd_check(args: &[String]) -> i32 {
+    let mut r = watchdog::Runner::new();
+    // 兼容早期 init 传入的 "run"；进程看门狗是一次性任务，不是常驻服务。
+    let a0 = args.first().map(|s| s.as_str()).filter(|s| *s != "run");
+    if let Some(a) = a0 {
+        match a {
+            "--check" => { r.check = true; r.verbose = true; }
+            "-v" => r.verbose = true,
+            _ => { eprintln!("usage: net-guardian.sh check [-v|--check]"); return 2; }
+        }
+    }
+    r.run()
+}
+fn cmd_net_guardian(args: &[String]) -> i32 {
+    let role = args.first().map(|s| s.as_str()).unwrap_or("");
+    let rest = if args.is_empty() { &args[..] } else { &args[1..] };
+    match role {
+        "guard" => { let mut g = guard::Guard::new(guard::Options::load()); g.run() }
+        "gate" => disguise::run(rest),
+        "box" => blackbox::main_entry(rest),
+        "check" => cmd_check(rest),
+        _ => { eprintln!("usage: net-guardian.sh {{guard|gate|box|check}} [args]"); 2 }
+    }
+}
 fn run(sub: &str, args: &[String]) -> i32 {
     match sub {
         "net-state" => cmd_net_state(args),
         "wan-probe" => cmd_wan_probe(args),
         "urandom" => cmd_urandom(args),
         "campus-drcom" => match args.first().map(|s| s.as_str()) { Some("once") => drcom::run_once(), Some("force") => drcom::run(true), _ => drcom::run(false) },
+        "net-guardian" => cmd_net_guardian(args),
         "campus-guard" => { let mut g = guard::Guard::new(guard::Options::load()); g.run() }
         "disguise-gate" => disguise::run(args),
         "edge-dns" => edgedns::main_entry(),
         "wb-blackbox" => blackbox::main_entry(args),
-        "probe-watchdog" => {
-            let mut r = watchdog::Runner::new();
-            // 兼容早期 init 传入的 "run"；探针看门狗是一次性任务，不是常驻服务。
-            let a0 = args.first().map(|s| s.as_str()).filter(|s| *s != "run");
-            if let Some(a) = a0 {
-                match a {
-                    "--check" => { r.check = true; r.verbose = true; }
-                    "-v" => r.verbose = true,
-                    _ => { eprintln!("usage: probe-watchdog.sh [-v|--check]"); return 2; }
-                }
-            }
-            r.run()
-        }
+        "probe-watchdog" => cmd_check(args),
         "diag-log" => diag::loop_run(),
         "boot-order" => { let dry = args.first().map(|s| s == "--dry-run").unwrap_or(false); bootorder::run(dry) }
         "lan-gate" => cmd_lan_gate(args),
@@ -139,6 +153,7 @@ fn run(sub: &str, args: &[String]) -> i32 {
         "wifi24off" => openwrt::wifi24off_start(),
         "firewall-dsh" => openwrt::firewall_dsh(),
         "portal-block-dsh" => openwrt::portal_block_dsh(),
+        "guardian-gate-dsh" => openwrt::guardian_gate_dsh(args),
         "disguise-gate-dsh" => openwrt::disguise_gate_dsh(args),
         "webui" => {
             let which = args.first().map(|s| s.as_str()).unwrap_or("index");
