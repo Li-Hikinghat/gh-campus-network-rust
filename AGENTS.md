@@ -1,6 +1,6 @@
 # AGENT 贡献纪律
 
-> **Rust 版说明**：本仓库是 `gh-campus-network` 的 Rust 版。全部功能用 Rust（std-only）重写为单二进制 `campusnet`，源码位于 `src/`，通过 `Cargo.toml` 与 `scripts/build-router.sh` 构建；除此之外，本说明文档正文与 sh 版仓库保持一致。
+> **Rust 版说明**：本仓库是 `gh-campus-network` 的 Rust 版。全部功能用 Rust（std-only）重写为单二进制 `campusnet`，源码位于 `src/`，通过 `Cargo.toml` 与 `scripts/build-router.sh` 构建；第 1–4 节与 sh 版仓库保持一致，第 5 节为 Rust 版专属的构建纪律。
 
 面向在本仓库工作的 AI / 自动化贡献者。动手前先读本文件；涉及路由器操作的，另见 [SKILL.md](SKILL.md) 的操作纪律。
 
@@ -43,3 +43,9 @@
 - **允许保留的短名仅限**：`ip`、`url` 这类通用技术词、位置参数 `$1`/`$2`、外部契约字段（状态行 JSON 的 `h`/`st`/`ip`/`n`/`c`/`sc`/`iv`/`po`/`v`）、环境变量（`EDNS_*` / `DNS_PIN_*`）、文件与目录名。
 - **外部契约不改名**：状态行 JSON 字段、环境变量名、配置文件路径、函数名与调用约定属于对外接口，内部变量重命名时不得改动它们；行为保持不变。
 - 改名后必须跑语法检查与现有测试（如 `sh -n`、`node --check`、`tests/rules-test.sh`），确认行为不变再提交。
+
+## 5. 构建与编译纪律（Rust 版）
+
+- 本仓库所有代码的编译（含本地校验、测试与发布构建）**必须**在云电脑上完成，不得在开发机或其他环境编译。
+- 必须使用**最新 LTS 版 Rust**（即 `rustup` 的 `stable` 最新稳定版）编译：编译前先在云电脑执行 `rustup update stable`，并用 `rustc --version` 确认已更新到最新版本；禁止使用旧工具链或固定旧版本编译。
+- 标准构建命令：`cargo build --release --locked`；交叉编译路由器固件使用 `scripts/build-router.sh`。提交前须在云电脑上用最新稳定版编译通过。
