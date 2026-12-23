@@ -26,7 +26,7 @@ start_service() {
     procd_close_instance
 }"#;
 
-const INIT_CAMPUS_GUARD: &str = r#"#!/bin/sh /etc/rc.common
+const INIT_GUARDIAN_GUARD: &str = r#"#!/bin/sh /etc/rc.common
 START=95
 STOP=10
 USE_PROCD=1
@@ -35,20 +35,20 @@ stop_service() {
 }
 start_service() {
     procd_open_instance
-    procd_set_param command /usr/bin/campusnet campus-guard
+    procd_set_param command /usr/bin/campusnet net-guardian guard
     procd_set_param respawn 3600 5 5
     procd_set_param stdout 1
     procd_set_param stderr 1
     procd_close_instance
 }"#;
 
-const INIT_DISGUISE_GATE: &str = r#"#!/bin/sh /etc/rc.common
+const INIT_GUARDIAN_GATE: &str = r#"#!/bin/sh /etc/rc.common
 START=40
 STOP=05
 USE_PROCD=1
 start_service() {
     procd_open_instance main
-    procd_set_param command /usr/bin/campusnet disguise-gate run
+    procd_set_param command /usr/bin/campusnet net-guardian gate run
     procd_set_param respawn 3600 5 5
     procd_set_param stdout 1
     procd_set_param stderr 1
@@ -71,27 +71,27 @@ stop_service() {
     /usr/bin/campusnet lan-gate flush >/dev/null 2>&1 || :
 }"#;
 
-const INIT_WB_BLACKBOX: &str = r#"#!/bin/sh /etc/rc.common
+const INIT_GUARDIAN_BOX: &str = r#"#!/bin/sh /etc/rc.common
 START=99
 STOP=10
 USE_PROCD=1
 start_service() {
     procd_open_instance
-    procd_set_param command /usr/bin/campusnet wb-blackbox
+    procd_set_param command /usr/bin/campusnet net-guardian box run
     procd_set_param respawn 3600 5 0
     procd_set_param stdout 1
     procd_set_param stderr 1
     procd_close_instance
 }"#;
 
-const INIT_PROBE_WATCHDOG: &str = r#"#!/bin/sh /etc/rc.common
+const INIT_GUARDIAN_CHECK: &str = r#"#!/bin/sh /etc/rc.common
 START=94
 STOP=01
 start() {
     (
         sleep 75
-        logger -t probe-watchdog "boot check (75s after boot)"
-        /usr/bin/campusnet probe-watchdog
+        logger -t guardian-check "boot check (75s after boot)"
+        /usr/bin/campusnet net-guardian check
     ) &
 }
 stop() { :; }"#;
@@ -109,7 +109,7 @@ start_service() {
 }"#;
 
 const DSH_DISGUISE: &str = r#"#!/bin/sh
-exec /usr/bin/campusnet disguise-gate-dsh "$@"
+exec /usr/bin/campusnet guardian-gate-dsh "$@"
 "#;
 const DSH_FIREWALL: &str = r#"#!/bin/sh
 exec /usr/bin/campusnet firewall-dsh "$@"
@@ -152,14 +152,14 @@ start_service() {
     procd_close_instance
 }"#.into() },
         Asset { path: "/etc/init.d/campus-drcom", mode: 0o755, content: INIT_CAMPUS_DRCOM.into() },
-        Asset { path: "/etc/init.d/campus-guard", mode: 0o755, content: INIT_CAMPUS_GUARD.into() },
-        Asset { path: "/etc/init.d/disguise-gate", mode: 0o755, content: INIT_DISGUISE_GATE.into() },
-        Asset { path: "/etc/init.d/wb-blackbox", mode: 0o755, content: INIT_WB_BLACKBOX.into() },
-        Asset { path: "/etc/init.d/probe-watchdog", mode: 0o755, content: INIT_PROBE_WATCHDOG.into() },
+        Asset { path: "/etc/init.d/guardian-guard", mode: 0o755, content: INIT_GUARDIAN_GUARD.into() },
+        Asset { path: "/etc/init.d/guardian-gate", mode: 0o755, content: INIT_GUARDIAN_GATE.into() },
+        Asset { path: "/etc/init.d/guardian-box", mode: 0o755, content: INIT_GUARDIAN_BOX.into() },
+        Asset { path: "/etc/init.d/guardian-check", mode: 0o755, content: INIT_GUARDIAN_CHECK.into() },
         Asset { path: "/etc/init.d/diag-log", mode: 0o755, content: INIT_DIAG_LOG.into() },
         Asset { path: "/etc/firewall.dsh", mode: 0o755, content: DSH_FIREWALL.into() },
         Asset { path: "/etc/portal-block.dsh", mode: 0o755, content: DSH_PORTAL.into() },
-        Asset { path: "/etc/disguise-gate.dsh", mode: 0o755, content: DSH_DISGUISE.into() },
+        Asset { path: "/etc/guardian-gate.dsh", mode: 0o755, content: DSH_DISGUISE.into() },
     ]
 }
 
@@ -170,11 +170,8 @@ pub fn compat_wrappers() -> Vec<Asset> {
         Asset { path: "/usr/libexec/urandom.sh", mode: 0o755, content: "#!/bin/sh\nexec /usr/bin/campusnet urandom \"$@\"\n".into() },
         Asset { path: "/usr/libexec/net-state.sh", mode: 0o755, content: "#!/bin/sh\nexec /usr/bin/campusnet net-state \"$@\"\n".into() },
         Asset { path: "/usr/libexec/campus-drcom.sh", mode: 0o755, content: "#!/bin/sh\nexec /usr/bin/campusnet campus-drcom \"$@\"\n".into() },
-        Asset { path: "/usr/libexec/campus-guard.sh", mode: 0o755, content: "#!/bin/sh\nexec /usr/bin/campusnet campus-guard \"$@\"\n".into() },
-        Asset { path: "/usr/libexec/disguise-gate.sh", mode: 0o755, content: "#!/bin/sh\nexec /usr/bin/campusnet disguise-gate \"$@\"\n".into() },
+        Asset { path: "/usr/libexec/net-guardian.sh", mode: 0o755, content: "#!/bin/sh\nexec /usr/bin/campusnet net-guardian \"$@\"\n".into() },
         Asset { path: "/usr/libexec/edge-dns.sh", mode: 0o755, content: "#!/bin/sh\nexec /usr/bin/campusnet edge-dns \"$@\"\n".into() },
-        Asset { path: "/usr/libexec/wb-blackbox.sh", mode: 0o755, content: "#!/bin/sh\nexec /usr/bin/campusnet wb-blackbox \"$@\"\n".into() },
-        Asset { path: "/usr/libexec/probe-watchdog.sh", mode: 0o755, content: "#!/bin/sh\nexec /usr/bin/campusnet probe-watchdog \"$@\"\n".into() },
         Asset { path: "/usr/libexec/diag-log.sh", mode: 0o755, content: "#!/bin/sh\nexec /usr/bin/campusnet diag-log \"$@\"\n".into() },
         Asset { path: "/usr/libexec/boot-order.sh", mode: 0o755, content: "#!/bin/sh\nexec /usr/bin/campusnet boot-order \"$@\"\n".into() },
         Asset { path: "/usr/libexec/lan-gate.sh", mode: 0o755, content: "#!/bin/sh\nexec /usr/bin/campusnet lan-gate \"$@\"\n".into() },
@@ -250,6 +247,7 @@ pub fn portal_block_dsh() -> i32 {
     }
     0
 }
+pub fn guardian_gate_dsh(args: &[String]) -> i32 { disguise::arm_dsh(args) }
 pub fn disguise_gate_dsh(args: &[String]) -> i32 { disguise::arm_dsh(args) }
 
 pub fn lan_gate_ip() -> i32 {

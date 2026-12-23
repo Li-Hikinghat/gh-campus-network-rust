@@ -2,8 +2,8 @@ use std::fs;
 use crate::util::*;
 
 const STEPS: [(&str, i32); 6] = [
-    ("disguise-gate", 40), ("diag-log", 93), ("probe-watchdog", 94),
-    ("campus-guard", 95), ("campus-drcom", 96), ("ua3f", 99),
+    ("guardian-gate", 40), ("diag-log", 93), ("guardian-check", 94),
+    ("guardian-guard", 95), ("campus-drcom", 96), ("ua3f", 99),
 ];
 
 fn read_start(content: &str) -> Option<String> {
@@ -72,7 +72,7 @@ pub fn run(dry: bool) -> i32 {
         println!();
         println!("== /etc/rc.d 现状 ==");
         if let Ok(rd) = fs::read_dir("/etc/rc.d") {
-            let names = ["ua3f", "disguise-gate", "diag-log", "probe-watchdog", "campus-guard", "campus-drcom"];
+            let names = ["ua3f", "guardian-gate", "diag-log", "guardian-check", "guardian-guard", "campus-drcom"];
             for e in rd.flatten() {
                 let n = e.file_name().to_string_lossy().into_owned();
                 if names.iter().any(|x| n.ends_with(x)) && n.starts_with('S') { println!("  {}", n); }

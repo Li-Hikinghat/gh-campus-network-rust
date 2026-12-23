@@ -4,21 +4,21 @@ use crate::util::*;
 const RESTART_GAP: i64 = 600;
 const MISS_LIMIT: i64 = 3;
 const DEFAULTS: [&str; 6] = [
-    "campus-guard /tmp/campus-guard.hb 180",
+    "guardian-guard /tmp/guardian-guard.hb 180",
     "diag-log /tmp/diag-log.hb 180",
-    "wb-blackbox /tmp/wb-blackbox.hb 420",
+    "guardian-box /tmp/guardian-box.hb 420",
     "campus-drcom /tmp/campus-drcom.hb 120",
-    "disguise-gate /tmp/disguise-gate.hb 180",
+    "guardian-gate /tmp/guardian-gate.hb 180",
     "monitor /tmp/monitor.json 60",
 ];
 
 pub struct Runner { pub check: bool, pub verbose: bool, pub conf: String }
 impl Runner {
     pub fn new() -> Self {
-        Runner { check: false, verbose: false, conf: env_or("PROBE_WATCHDOG_CONF", "/etc/probe-watchdog.conf") }
+        Runner { check: false, verbose: false, conf: env_or("GUARDIAN_CHECK_CONF", "/etc/guardian-check.conf") }
     }
     fn say(&self, msg: &str) {
-        if !self.check { log_syslog("probe-watchdog", msg); }
+        if !self.check { log_syslog("guardian-check", msg); }
         if self.verbose { println!("{}", msg); }
     }
     fn load_service(&self, name: &str) -> Option<String> {
@@ -30,7 +30,7 @@ impl Runner {
         Some(svc)
     }
     fn recover(&self, up: i64, name: &str, key: &str, action: &str, reason: &str, instance: &str) {
-        let stamp = format!("/tmp/probe-watchdog.{}.stamp", key);
+        let stamp = format!("/tmp/guardian-check.{}.stamp", key);
         if let Ok(last) = read_trim(&stamp) {
             let last = last.trim();
             if !last.is_empty() && !last.is_empty() && last.bytes().all(|b| b.is_ascii_digit()) && last.len() <= 18 {
@@ -51,7 +51,7 @@ impl Runner {
             self.say(&format!("{} 未确认运行，下轮重试", key)); return;
         }
         let _ = write_file(&stamp, &format!("{}\n", up));
-        let _ = fs::remove_file(format!("/tmp/probe-watchdog.{}.miss", key));
+        let _ = fs::remove_file(format!("/tmp/guardian-check.{}.miss", key));
     }
     fn heartbeat_age(&self, up: i64, name: &str, hb: &str, max: i64, pid: &str) -> Option<i64> {
         if name == "monitor" && hb.ends_with("monitor.json") {
@@ -72,7 +72,7 @@ impl Runner {
         if t <= 0 { return None; }
         let now = now_unix();
         let mut age = now - t;
-        let prev = format!("/tmp/probe-watchdog.{}.sample", name);
+        let prev = format!("/tmp/guardian-check.{}.sample", name);
         if let Ok(data) = fs::read_to_string(&prev) {
             let f: Vec<&str> = data.split_whitespace().collect();
             if f.len() >= 4 && f[0].bytes().all(|b| b.is_ascii_digit()) && f[2].bytes().all(|b| b.is_ascii_digit()) && f[3].bytes().all(|b| b.is_ascii_digit()) {
@@ -126,7 +126,7 @@ impl Runner {
             self.recover(up, name, name, "restart", "主进程不在", instance); return;
         }
         let pid = service_field(&svc, name, instance, "pid");
-        let miss = format!("/tmp/probe-watchdog.{}.miss", name);
+        let miss = format!("/tmp/guardian-check.{}.miss", name);
         if let Some(age) = self.heartbeat_age(up, name, hb, max, &pid) {
             if !self.check { let _ = fs::remove_file(&miss); }
             if age > max { self.recover(up, name, name, "restart", &format!("心跳 {}s 超过 {}s", age, max), instance); return; }
@@ -137,7 +137,7 @@ impl Runner {
             if count >= MISS_LIMIT { self.recover(up, name, name, "restart", &format!("连续 {} 轮无有效心跳", count), instance); return; }
             if self.verbose { self.say(&format!("{} 无有效心跳（{}/{}）", name, count, MISS_LIMIT)); }
         }
-        if name == "disguise-gate" && service_field(&svc, name, "jump", "running") == "false"
+        if name == "guardian-gate" && service_field(&svc, name, "jump", "running") == "false"
             && !exists("/tmp/monitor-stopped") && non_empty_file("/www/monitor/index.html")
             && is_executable("/www/cgi-bin/monitor") && is_executable("/usr/libexec/monitor-jump/jump") {
             self.recover(up, name, &format!("{}.jump", name), "reload", "跳转进程不在", "jump");

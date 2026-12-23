@@ -8,9 +8,9 @@ use crate::{langate, netstate};
 
 pub const CHECK_HOST: &str = "connect.rom.miui.com";
 pub const CHECK_PATH: &str = "/generate_204";
-pub const STATE_PATH: &str = "/tmp/campus-guard.state";
-pub const HB_PATH: &str = "/tmp/campus-guard.hb";
-pub const CURFEW_STAMP: &str = "/tmp/campus-guard.curfew.stamp";
+pub const STATE_PATH: &str = "/tmp/guardian-guard.state";
+pub const HB_PATH: &str = "/tmp/guardian-guard.hb";
+pub const CURFEW_STAMP: &str = "/tmp/guardian-guard.curfew.stamp";
 pub const DEAD_LIMIT: i32 = 3;
 pub const AUTH_COOLDOWN: i64 = 180;
 
@@ -28,17 +28,17 @@ impl Options {
         let portal = uci_get_def("campus-drcom.main.portal", "http://1.1.1.1:8888");
         let portal_url = format!("{}/", portal.trim_end_matches('/'));
         Options {
-            ok_min: envint("GUARD_OK_MIN", 12), ok_max: envint("GUARD_OK_MAX", 28),
-            fast_min: envint("GUARD_FAST_MIN", 5), fast_max: envint("GUARD_FAST_MAX", 10),
-            deg_min: envint("GUARD_DEG_MIN", 20), deg_max: envint("GUARD_DEG_MAX", 40),
+            ok_min: envint("GUARDIAN_GUARD_OK_MIN", 12), ok_max: envint("GUARDIAN_GUARD_OK_MAX", 28),
+            fast_min: envint("GUARDIAN_GUARD_FAST_MIN", 5), fast_max: envint("GUARDIAN_GUARD_FAST_MAX", 10),
+            deg_min: envint("GUARDIAN_GUARD_DEG_MIN", 20), deg_max: envint("GUARDIAN_GUARD_DEG_MAX", 40),
             dead_limit: DEAD_LIMIT, auth_cooldown: AUTH_COOLDOWN,
-            portal_timeout: envint("PORTAL_TIMEOUT", 5), portal_check_gap: envint("PORTAL_CHECK_GAP", 60) as i64,
-            curfew_hold: envint("CURFEW_HOLD", 1800) as i64, probe_urls: urls, portal_url,
+            portal_timeout: envint("GUARDIAN_GUARD_PORTAL_TIMEOUT", 5), portal_check_gap: envint("GUARDIAN_GUARD_PORTAL_CHECK_GAP", 60) as i64,
+            curfew_hold: envint("GUARDIAN_GUARD_CURFEW_HOLD", 1800) as i64, probe_urls: urls, portal_url,
             state_path: STATE_PATH.into(), hb_path: HB_PATH.into(), curfew_stamp: CURFEW_STAMP.into(),
         }
     }
 }
-fn logf(msg: &str) { log_syslog("campus-guard", msg); }
+fn logf(msg: &str) { log_syslog("guardian-guard", msg); }
 
 pub struct Guard {
     pub opt: Options, dead: i32, degraded: bool, state_word: String,

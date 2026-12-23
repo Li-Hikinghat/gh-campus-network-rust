@@ -98,7 +98,7 @@ pub fn net_cache_path() -> String {
     if let Ok(v) = env::var("NET_STATE_CACHE") { if !v.is_empty() { return v; } }
     cache_path()
 }
-pub fn guard_path() -> String { env_or("NET_STATE_GUARD", "/tmp/campus-guard.state") }
+pub fn guard_path() -> String { env_or("NET_STATE_GUARD", "/tmp/guardian-guard.state") }
 fn guard_word() -> String {
     let p = guard_path();
     match fs::read_to_string(&p) { Ok(s) if !s.is_empty() => s.replace(['\r','\n'], ""), _ => String::new() }

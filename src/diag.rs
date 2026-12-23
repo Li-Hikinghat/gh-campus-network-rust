@@ -27,7 +27,7 @@ pub fn sample() -> String {
     }
     let conns = fs::read_to_string("/proc/net/nf_conntrack").map(|s| if s.is_empty() { 0 } else { s.trim_end_matches('\n').split('\n').count() }).unwrap_or(0);
     let mut st = "normal".to_string();
-    if let Ok(data) = fs::read_to_string("/tmp/campus-guard.state") {
+    if let Ok(data) = fs::read_to_string("/tmp/guardian-guard.state") {
         let v = data.replace(['\r','\n'], "");
         if !v.is_empty() { st = v; }
     }

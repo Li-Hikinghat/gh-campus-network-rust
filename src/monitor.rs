@@ -89,7 +89,7 @@ pub fn health_json() -> String {
     let code = pick_net(&ns_raw, "code");
     let age = pick_net(&ns_raw, "age");
     let mut gate = String::new(); let mut gate_reason = String::new();
-    if let Some(data) = read_opt(&env_or("GATE_STATE", "/tmp/disguise-gate.state")) {
+    if let Some(data) = read_opt(&env_or("GATE_STATE", "/tmp/guardian-gate.state")) {
         if !data.is_empty() {
             let lines: Vec<&str> = data.split('\n').collect();
             for line in &lines { if let Some(g) = first_gate_match(line) { gate = g; break; } }
@@ -97,7 +97,7 @@ pub fn health_json() -> String {
         }
     }
     let mut guard = String::new();
-    if let Some(data) = read_opt(&env_or("GUARD_STATE", "/tmp/campus-guard.state")) {
+    if let Some(data) = read_opt(&env_or("GUARD_STATE", "/tmp/guardian-guard.state")) {
         if !data.is_empty() { guard = data.replace(['\r', '\n'], ""); }
     }
     let mut fails: i64 = 0; let mut fage = String::new();
@@ -161,7 +161,7 @@ pub fn health_json() -> String {
         detail = "出口看门狗已标记隐蔽宵禁：门户可达、外网连续探测失败。重登无用，脚本继续探测，恢复后自动解除。".into();
     } else if guard == "degraded" {
         level = "warn".into(); title = "校园出口连续探测失败（已标记降级）".into();
-        detail = "campus-guard 连续 3 次探测失败才打这个标记。认证许可单独判定，默认路由不变。".into();
+        detail = "出口看门狗连续 3 次探测失败才打这个标记。认证许可单独判定，默认路由不变。".into();
     }
     let since: i64;
     if level == "ok" {
