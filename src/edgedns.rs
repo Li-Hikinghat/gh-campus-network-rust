@@ -1,11 +1,22 @@
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs;
+use std::sync::Mutex;
 use std::thread;
 use std::time::Duration;
 use crate::util::*;
 
 fn ev(name: &str, def: &str) -> String { env::var(name).ok().filter(|v| !v.is_empty()).unwrap_or_else(|| def.to_string()) }
 fn evi(name: &str, def: i64) -> i64 { env::var(name).ok().filter(|v| !v.is_empty()).map(|v| num(&v, def)).unwrap_or(def) }
+
+// 并发档位阈值（口径见 reference/edge-dns.md §3）：
+// 池大小（含当前钉住地址）≤ 小池上限时走小池档：最多 3 路并发，尽量少并发；
+// 池大小 > 小池上限时走大池档：每批并发数在 4–6 之间由 /dev/urandom 真随机取。
+const SMALL_POOL_LIMIT: usize = 11;
+const SMALL_BATCH_SIZE: usize = 3;
+const LARGE_BATCH_MIN: i64 = 4;
+const LARGE_BATCH_MAX: i64 = 6;
+const LARGE_BATCH_FALLBACK: i64 = 4;
 
 pub struct Cfg {
     pub conf: String, pub hosts: String, pub state: String, pub pool: String, pub run: String, pub status: String,
@@ -15,6 +26,7 @@ pub struct Cfg {
     pub pool_min: usize, pub pool_max: usize, pub iv_init: i64,
     pub doh: String, pub doh_aliyun: String, pub multi_a_max_age: i64,
     pub net_life: String,
+    pub probe_batch: i64, pub cooldown_min: i64, pub cooldown_max: i64,
 }
 impl Cfg {
     pub fn load() -> Self {
@@ -34,6 +46,9 @@ impl Cfg {
             iv_init: evi("EDNS_IV_INIT", 120),
             doh: ev("EDNS_DOH", "https://doh.pub/dns-query"), doh_aliyun: ev("EDNS_DOH_ALIYUN", "https://dns.alidns.com/resolve"),
             multi_a_max_age: evi("EDNS_MULTI_A_MAX_AGE", 3600), net_life: String::new(),
+            probe_batch: evi("EDNS_PROBE_BATCH", 3),
+            cooldown_min: evi("EDNS_PROBE_COOLDOWN_MIN", 3),
+            cooldown_max: evi("EDNS_PROBE_COOLDOWN_MAX", 7),
         };
         if c.dry {
             let dry = format!("{}/dry", c.run);
@@ -55,6 +70,21 @@ impl Cfg {
         if self.dry { println!("[DRY] {}", msg); }
     }
     fn say(&self, msg: &str) { if self.dry { println!("[DRY] {}", msg); } }
+}
+#[cfg(test)]
+impl Cfg {
+    fn load_default_for_test() -> Self {
+        Self {
+            conf: String::new(), hosts: String::new(), state: String::new(), pool: String::new(),
+            run: String::new(), status: String::new(), log: String::new(), lock: String::new(),
+            dry: true, require_net: false, no_reload: true, night_quiet: String::new(),
+            probe_timeout: 8, measure_timeout: 12, measure_bytes: 16384,
+            lat_fast: 80.0, lat_slow: 1200.0, spd_fast: 800.0, spd_slow: 8.0,
+            w_lat: 30.0, w_spd: 70.0, pool_min: 4, pool_max: 16, iv_init: 120,
+            doh: String::new(), doh_aliyun: String::new(), multi_a_max_age: 3600, net_life: String::new(),
+            probe_batch: 3, cooldown_min: 3, cooldown_max: 7,
+        }
+    }
 }
 fn local_time(fmt: &str) -> String { run_stdout("date", &[&format!("+{}", fmt)]).0.trim().to_string() }
 
@@ -100,16 +130,96 @@ fn save_pool(cfg: &Cfg, map: &[(String, Vec<String>)]) {
     let _ = write_atomic(&cfg.pool, &s, 0o644);
 }
 
-fn probe_ip(r: &Rule, ip: &str, timeout: i64) -> Option<i64> {
+// ---- 评分表（tmpfs 运行期文件；父进程统一读写，探测线程不直接碰文件）----
+
+#[derive(Clone, Default)]
+struct ScoreRecord { timeouts: i64, succ: i64, last_probe: i64 }
+
+fn score_file_path(cfg: &Cfg, host: &str) -> String { format!("{}/score/{}", cfg.run, host) }
+
+fn read_score_records(cfg: &Cfg, host: &str) -> HashMap<String, ScoreRecord> {
+    let mut map = HashMap::new();
+    let Ok(data) = fs::read_to_string(score_file_path(cfg, host)) else { return map; };
+    for line in data.lines() {
+        let f: Vec<&str> = line.split_whitespace().collect();
+        if f.len() >= 4 {
+            let timeouts = f[1].parse::<i64>().unwrap_or(0);
+            let succ = f[2].parse::<i64>().unwrap_or(0);
+            let last_probe = f[3].parse::<i64>().unwrap_or(0);
+            map.insert(f[0].to_string(), ScoreRecord { timeouts, succ, last_probe });
+        }
+    }
+    map
+}
+
+fn write_score_records(cfg: &Cfg, host: &str, map: &HashMap<String, ScoreRecord>) {
+    let _ = fs::create_dir_all(format!("{}/score", cfg.run));
+    let mut ips: Vec<&String> = map.keys().collect();
+    ips.sort();
+    let mut s = String::new();
+    for ip in ips {
+        let rec = &map[ip];
+        s.push_str(&format!("{} {} {} {}\n", ip, rec.timeouts, rec.succ, rec.last_probe));
+    }
+    let _ = write_atomic(&score_file_path(cfg, host), &s, 0o644);
+}
+
+fn record_probe_ok(map: &mut HashMap<String, ScoreRecord>, ip: &str, now: i64) {
+    let rec = map.entry(ip.to_string()).or_default();
+    rec.succ += 1;
+    rec.last_probe = now;
+}
+
+fn record_probe_fail(map: &mut HashMap<String, ScoreRecord>, ip: &str) {
+    let rec = map.entry(ip.to_string()).or_default();
+    rec.timeouts += 1;
+    rec.succ = 0;
+}
+
+// ---- 可达性探测：HEAD→GET 或 仅 GET（按超时记录分流）----
+
+#[derive(Clone, Copy)]
+enum ProbeMethod { Head, GetFirstKilobyte }
+
+fn curl_probe(r: &Rule, ip: &str, method: ProbeMethod, timeout: i64) -> Option<i64> {
     let resolve = format!("{}:443:{}", r.host, ip);
-    let out = run_stdout("curl", &["-sS", "-I", "-o", "/dev/null", "--connect-timeout", "4", "--max-time", &timeout.to_string(), "-w", "%{time_appconnect} %{time_total}", "--resolve", &resolve, &r.url]);
+    let mut args: Vec<String> = vec!["-sS".into()];
+    match method {
+        ProbeMethod::Head => { args.push("-I".into()); args.push("-o".into()); args.push("/dev/null".into()); }
+        ProbeMethod::GetFirstKilobyte => { args.push("-o".into()); args.push("/dev/null".into()); args.push("--range".into()); args.push("0-1023".into()); }
+    }
+    args.push("--connect-timeout".into()); args.push("4".into());
+    args.push("--max-time".into()); args.push(timeout.to_string());
+    args.push("-w".into()); args.push("%{time_appconnect} %{time_total}".into());
+    args.push("--resolve".into()); args.push(resolve);
+    args.push(r.url.clone());
+    let args_ref: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+    let out = run_stdout("curl", &args_ref);
     if !out.1 { return None; }
-    let f: Vec<&str> = out.0.split_whitespace().collect();
+    parse_probe_latency(&out.0)
+}
+
+fn parse_probe_latency(out: &str) -> Option<i64> {
+    let f: Vec<&str> = out.split_whitespace().collect();
     let ac: f64 = f.first().and_then(|s| s.parse().ok()).unwrap_or(0.0);
     let total: f64 = f.get(1).and_then(|s| s.parse().ok()).unwrap_or(0.0);
     if total <= 0.0 && ac <= 0.0 { return None; }
     Some(((if ac > 0.0 { ac } else { total }) * 1000.0) as i64)
 }
+
+/// 可达性探测。有超时记录的地址跳过 HEAD，只做 GET 前 1 KB；其余地址先 HEAD、失败再 GET。
+/// 只看 curl 返回码（rc=0 即算通），不看 HTTP 状态码；任何 HTTP 响应都算可达。
+fn probe_ip(r: &Rule, ip: &str, timeout: i64, has_timeout: bool) -> Option<i64> {
+    if has_timeout {
+        curl_probe(r, ip, ProbeMethod::GetFirstKilobyte, timeout)
+    } else {
+        match curl_probe(r, ip, ProbeMethod::Head, timeout) {
+            Some(lat) => Some(lat),
+            None => curl_probe(r, ip, ProbeMethod::GetFirstKilobyte, timeout),
+        }
+    }
+}
+
 fn measure_ip(r: &Rule, ip: &str, timeout: i64, bytes: i64) -> Option<(i64, f64)> {
     let resolve = format!("{}:443:{}", r.host, ip);
     let range = format!("0-{}", (bytes - 1).max(0));
@@ -188,6 +298,142 @@ fn parse_quiet(s: &str) -> (i32, i32) {
     let mut it = s.split('-'); let a = it.next().and_then(|x| x.parse::<i32>().ok()).unwrap_or(0);
     let b = it.next().and_then(|x| x.parse::<i32>().ok()).unwrap_or(0); (a, b)
 }
+
+// ---- 探测节拍：每批若干个 IP 后真随机冷却；同一 IP 本轮不重复计数 ----
+
+struct Cadence { probed_count: i64, seen: HashSet<String> }
+impl Cadence {
+    fn new() -> Self { Self { probed_count: 0, seen: HashSet::new() } }
+
+    /// 返回本轮该 IP 探测前应等待的冷却时长；重复见到的 IP 不重复冷却。
+    fn before_probe(&mut self, ip: &str, cfg: &Cfg) -> Duration {
+        if self.seen.contains(ip) { return Duration::ZERO; }
+        let batch = cfg.probe_batch.max(1);
+        let mut cool = Duration::ZERO;
+        if self.probed_count >= batch && self.probed_count % batch == 0 {
+            let low = cfg.cooldown_min.max(1);
+            let high = cfg.cooldown_max.max(low);
+            let secs = rand_range(low, high).unwrap_or((low + high) / 2);
+            cool = Duration::from_secs(secs.max(0) as u64);
+        }
+        self.seen.insert(ip.to_string());
+        self.probed_count += 1;
+        cool
+    }
+}
+
+// ---- 探测并发调度 ----
+
+struct ProbeOutcome { ip: String, reachable: bool, lat: i64, confirmed: bool }
+
+/// 大池档一批的并发数：/dev/urandom 真随机取 4–6；读不到熵时保底 4；剩余不足不补位。
+fn large_batch_size(remaining: usize) -> usize {
+    let random = rand_range(LARGE_BATCH_MIN, LARGE_BATCH_MAX).unwrap_or(LARGE_BATCH_FALLBACK);
+    (random as usize).max(1).min(remaining)
+}
+
+/// 小池档一批的并发数：最多 3，剩余几个就并发几个。
+fn small_batch_size(remaining: usize) -> usize {
+    SMALL_BATCH_SIZE.min(remaining)
+}
+
+/// 单 IP 的节拍冷却（父线程串行调用）。
+fn cooldown_one(cadence: &Mutex<Cadence>, ip: &str, cfg: &Cfg) -> Duration {
+    let mut cad = cadence.lock().unwrap();
+    cad.before_probe(ip, cfg)
+}
+
+/// 派发一批并发前，由父线程按批内 IP 顺序依次累计应等待时长；计数与去重沿用现有口径。
+/// worker 内不再查询节拍、不再 sleep。
+fn plan_cooldown(cadence: &Mutex<Cadence>, ips: &[String], cfg: &Cfg) -> Duration {
+    let mut total = Duration::ZERO;
+    let mut cad = cadence.lock().unwrap();
+    for ip in ips {
+        total += cad.before_probe(ip, cfg);
+    }
+    total
+}
+
+/// 当前钉住地址：父线程先按节拍 sleep，再单次首探；按既有口径不做二次确认。
+fn probe_pinned(cfg: &Cfg, r: &Rule, ip: &str, has_timeout: bool, cadence: &Mutex<Cadence>) -> ProbeOutcome {
+    thread::sleep(cooldown_one(cadence, ip, cfg));
+    let first = probe_ip(r, ip, cfg.probe_timeout, has_timeout);
+    match first {
+        Some(lat) => ProbeOutcome { ip: ip.to_string(), reachable: true, lat, confirmed: true },
+        None => ProbeOutcome { ip: ip.to_string(), reachable: false, lat: 0, confirmed: true },
+    }
+}
+
+/// 单个候选的首探（父线程串行上下文）：先按节拍 sleep，再发第一次 probe；不做二次确认。
+fn probe_first_serial(cfg: &Cfg, r: &Rule, ip: &str, has_timeout: bool, cadence: &Mutex<Cadence>) -> ProbeOutcome {
+    thread::sleep(cooldown_one(cadence, ip, cfg));
+    let first = probe_ip(r, ip, cfg.probe_timeout, has_timeout);
+    match first {
+        Some(lat) => ProbeOutcome { ip: ip.to_string(), reachable: true, lat, confirmed: false },
+        None => ProbeOutcome { ip: ip.to_string(), reachable: false, lat: 0, confirmed: false },
+    }
+}
+
+/// 一批候选并发首探：派发前父线程累计并 sleep 整批冷却；批内 worker 只做第一次 probe，
+/// 不 sleep、不做二次确认。线程在作用域结束时全部 join，不留孤儿；curl 子进程由 output() 同步回收，
+/// 探测不产生临时文件。二次确认由父线程回收结果后串行完成。
+fn probe_batch_first(cfg: &Cfg, r: &Rule, batch: &[String], records: &HashMap<String, ScoreRecord>, cadence: &Mutex<Cadence>) -> Vec<ProbeOutcome> {
+    thread::sleep(plan_cooldown(cadence, batch, cfg));
+    if batch.len() <= 1 {
+        let ip = batch.first().cloned().unwrap_or_default();
+        let has_timeout = records.get(&ip).map(|rec| rec.timeouts > 0).unwrap_or(false);
+        return vec![probe_first_serial(cfg, r, &ip, has_timeout, cadence)];
+    }
+    let mut outcomes: Vec<ProbeOutcome> = Vec::with_capacity(batch.len());
+    thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(batch.len());
+        for ip in batch {
+            let has_timeout = records.get(ip).map(|rec| rec.timeouts > 0).unwrap_or(false);
+            let handle = scope.spawn(move || {
+                let first = probe_ip(r, ip, cfg.probe_timeout, has_timeout);
+                match first {
+                    Some(lat) => ProbeOutcome { ip: ip.clone(), reachable: true, lat, confirmed: false },
+                    None => ProbeOutcome { ip: ip.clone(), reachable: false, lat: 0, confirmed: false },
+                }
+            });
+            handles.push(handle);
+        }
+        for handle in handles {
+            outcomes.push(handle.join().unwrap());
+        }
+    });
+    outcomes
+}
+
+/// 扫池调度：按池大小选档。
+/// 小池（≤ 11）：首个候选串行首探，剩余候选按最多 3 路分批并发首探；
+/// 大池（> 11）：每批 4–6 路随机并发首探，剩余不足不补位。二次确认统一在父线程串行完成。
+fn probe_sweep(cfg: &Cfg, r: &Rule, rest: &[String], pool_size: usize, records: &HashMap<String, ScoreRecord>, cadence: &Mutex<Cadence>) -> Vec<ProbeOutcome> {
+    let mut results = Vec::new();
+    if rest.is_empty() { return results; }
+    if pool_size <= SMALL_POOL_LIMIT {
+        let first = &rest[0];
+        let first_has_timeout = records.get(first).map(|rec| rec.timeouts > 0).unwrap_or(false);
+        results.push(probe_first_serial(cfg, r, first, first_has_timeout, cadence));
+        let mut index = 1;
+        while index < rest.len() {
+            let batch_size = small_batch_size(rest.len() - index);
+            let batch: Vec<String> = rest[index..index + batch_size].to_vec();
+            results.extend(probe_batch_first(cfg, r, &batch, records, cadence));
+            index += batch_size;
+        }
+    } else {
+        let mut index = 0;
+        while index < rest.len() {
+            let batch_size = large_batch_size(rest.len() - index);
+            let batch: Vec<String> = rest[index..index + batch_size].to_vec();
+            results.extend(probe_batch_first(cfg, r, &batch, records, cadence));
+            index += batch_size;
+        }
+    }
+    results
+}
+
 pub fn main_entry() -> i32 {
     let cfg = Cfg::load();
     let _ = fs::create_dir_all(&cfg.run);
@@ -236,26 +482,58 @@ fn round(cfg: &Cfg) -> i32 {
         if pool.is_empty() { status.push_str(&status_line(&r.host, "dead", "", 0, 0, 0, cfg.iv_init, 0, now)); status.push('\n'); continue; }
         let mut best: Option<(i64, String, i64, i64)> = None; // score lat sc
         let mut reachable = 0i64; let mut fail = 0i64;
-        for ip in &pool {
-            if let Some(lat) = probe_ip(r, ip, cfg.probe_timeout) {
+
+        let current_ip = state.iter().find(|(h, _)| h == &r.host).map(|(_, i)| i.clone());
+        let mut records = read_score_records(cfg, &r.host);
+        let cadence = Mutex::new(Cadence::new());
+
+        // ① 当前钉住地址：串行单次首探（不做二次确认，沿用既有口径）
+        let mut outcomes: Vec<ProbeOutcome> = Vec::new();
+        if let Some(current) = &current_ip {
+            let has_timeout = records.get(current).map(|rec| rec.timeouts > 0).unwrap_or(false);
+            outcomes.push(probe_pinned(cfg, r, current, has_timeout, &cadence));
+        }
+
+        // ② 扫池：其余候选按池大小分档并发首探；测速（measure）始终串行
+        let rest: Vec<String> = pool.iter().filter(|ip| Some(*ip) != current_ip.as_ref()).cloned().collect();
+        let current_not_in_pool = current_ip.as_ref().map(|c| !pool.contains(c)).unwrap_or(false);
+        let pool_size = pool.len() + if current_not_in_pool { 1 } else { 0 };
+        outcomes.extend(probe_sweep(cfg, r, &rest, pool_size, &records, &cadence));
+
+        // ②.5 二次顺序确认：父线程按池顺序对首探通过的候选串行再探一次，两次都通才算可达；
+        // 第二次 probe 不重复计入冷却批次（沿用现有去重口径）。
+        for outcome in outcomes.iter_mut() {
+            if outcome.confirmed || !outcome.reachable { continue; }
+            let has_timeout = records.get(&outcome.ip).map(|rec| rec.timeouts > 0).unwrap_or(false);
+            outcome.reachable = probe_ip(r, &outcome.ip, cfg.probe_timeout, has_timeout).is_some();
+            outcome.confirmed = true;
+        }
+
+        // ③ 串行测速 + 决策打分；评分表由父进程统一更新
+        for outcome in &outcomes {
+            if outcome.reachable {
                 reachable += 1;
-                let mut sc = (score_lat(lat, cfg) * cfg.w_lat + 50.0 * cfg.w_spd) / 100.0;
+                let mut sc = (score_lat(outcome.lat, cfg) * cfg.w_lat + 50.0 * cfg.w_spd) / 100.0;
                 let mut measured = None;
                 if pool.len() > 1 {
-                    if let Some((mlat, spd)) = measure_ip(r, ip, cfg.measure_timeout, cfg.measure_bytes) {
+                    if let Some((mlat, spd)) = measure_ip(r, &outcome.ip, cfg.measure_timeout, cfg.measure_bytes) {
                         measured = Some(mlat);
                         sc = (score_lat(mlat, cfg) * cfg.w_lat + score_spd(spd, cfg) * cfg.w_spd) / 100.0;
                     }
                 }
-                scores.push((r.host.clone(), ip.clone(), now, 1));
+                record_probe_ok(&mut records, &outcome.ip, now);
+                scores.push((r.host.clone(), outcome.ip.clone(), now, 1));
                 let sc_i = sc.round() as i64;
-                cfg.say(&format!("probe {} {} ok lat={}ms sc={}", r.host, ip, measured.unwrap_or(lat), sc_i));
-                if best.as_ref().map(|b| sc_i > b.0).unwrap_or(true) { best = Some((sc_i, ip.clone(), measured.unwrap_or(lat), sc_i)); }
+                cfg.say(&format!("probe {} {} ok lat={}ms sc={}", r.host, outcome.ip, measured.unwrap_or(outcome.lat), sc_i));
+                if best.as_ref().map(|b| sc_i > b.0).unwrap_or(true) { best = Some((sc_i, outcome.ip.clone(), measured.unwrap_or(outcome.lat), sc_i)); }
             } else {
-                fail += 1; scores.push((r.host.clone(), ip.clone(), now, 0));
-                cfg.say(&format!("probe {} {} fail", r.host, ip));
+                fail += 1;
+                record_probe_fail(&mut records, &outcome.ip);
+                scores.push((r.host.clone(), outcome.ip.clone(), now, 0));
+                cfg.say(&format!("probe {} {} fail", r.host, outcome.ip));
             }
         }
+
         // 若有种子外的 DoH 候选且当前全挂或池太小，尝试补池
         if best.is_none() || pool.len() < cfg.pool_min {
             let mut extra: Vec<String> = Vec::new();
@@ -265,19 +543,36 @@ fn round(cfg: &Cfg) -> i32 {
             }
             if best.is_none() {
                 for ip in &extra {
-                    if let Some(lat) = probe_ip(r, ip, cfg.probe_timeout) {
-                        let sc_i = (score_lat(lat, cfg) * cfg.w_lat + 50.0 * cfg.w_spd).round() as i64;
-                        scores.push((r.host.clone(), ip.clone(), now, 1));
-                        pool.push(ip.clone()); best = Some((sc_i, ip.clone(), lat, sc_i)); reachable += 1; break;
-                    } else { scores.push((r.host.clone(), ip.clone(), now, 0)); fail += 1; }
+                    // 池外新候选：无超时记录，走 HEAD→GET；二次确认沿用扫池口径
+                    let has_timeout = records.get(ip).map(|rec| rec.timeouts > 0).unwrap_or(false);
+                    let cool = {
+                        let mut cad = cadence.lock().unwrap();
+                        cad.before_probe(ip, cfg)
+                    };
+                    thread::sleep(cool);
+                    let first = probe_ip(r, ip, cfg.probe_timeout, has_timeout);
+                    let confirmed = match first {
+                        Some(lat) => probe_ip(r, ip, cfg.probe_timeout, has_timeout).is_some().then_some(lat),
+                        None => None,
+                    };
+                    match confirmed {
+                        Some(lat) => {
+                            let sc_i = (score_lat(lat, cfg) * cfg.w_lat + 50.0 * cfg.w_spd).round() as i64;
+                            record_probe_ok(&mut records, ip, now);
+                            scores.push((r.host.clone(), ip.clone(), now, 1));
+                            pool.push(ip.clone()); best = Some((sc_i, ip.clone(), lat, sc_i)); reachable += 1; break;
+                        }
+                        None => { record_probe_fail(&mut records, ip); scores.push((r.host.clone(), ip.clone(), now, 0)); fail += 1; }
+                    }
                 }
             } else {
-                for ip in extra {
+                for ip in &extra {
                     if pool.len() >= cfg.pool_max { break; }
-                    if !pool.contains(&ip) { pool.push(ip); }
+                    if !pool.contains(ip) { pool.push(ip.to_string()); }
                 }
             }
         }
+        write_score_records(cfg, &r.host, &records);
         // 池修剪/扩展保持边界
         if pool.len() > cfg.pool_max { let keep = best.as_ref().map(|b| b.1.clone()); pool.retain(|ip| Some(ip) == keep.as_ref()); for ip in &extra_keep(&r.cands, &pool, cfg.pool_max - pool.len().min(cfg.pool_max)) { if !pool.contains(ip) { pool.push(ip.clone()); } } pool.truncate(cfg.pool_max); }
         if best.is_none() && pool.len() < cfg.pool_min && !r.cands.is_empty() { for ip in &r.cands { if !pool.contains(ip) { pool.push(ip.clone()); } if pool.len() >= cfg.pool_min { break; } } }
@@ -306,4 +601,69 @@ fn extra_keep(seed: &[String], pool: &[String], cap: usize) -> Vec<String> {
     let mut out = Vec::new();
     for ip in seed { if !pool.contains(ip) && !out.contains(ip) && out.len() < cap { out.push(ip.clone()); } }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_latency_prefers_appconnect() {
+        assert_eq!(parse_probe_latency("0.123 0.456"), Some(123));
+        assert_eq!(parse_probe_latency("0 0.456"), Some(456));
+        assert_eq!(parse_probe_latency(""), None);
+        assert_eq!(parse_probe_latency("0 0"), None);
+    }
+
+    #[test]
+    fn cadence_cooldown_hits_batch_boundary_and_dedupes() {
+        let cfg = Cfg {
+            probe_batch: 3, cooldown_min: 3, cooldown_max: 7, ..Cfg::load_default_for_test()
+        };
+        let mut cadence = Cadence::new();
+        // 一批内前三个不触发冷却
+        assert!(cadence.before_probe("10.0.0.1", &cfg).is_zero());
+        assert!(cadence.before_probe("10.0.0.2", &cfg).is_zero());
+        assert!(cadence.before_probe("10.0.0.3", &cfg).is_zero());
+        assert_eq!(cadence.probed_count, 3);
+        // 第四个进入下一批，边界处应有冷却
+        let cool = cadence.before_probe("10.0.0.4", &cfg);
+        assert!(!cool.is_zero());
+        assert!(cool.as_secs() >= 3 && cool.as_secs() <= 7);
+        // 重复见到同一 IP 不重复计数、不冷却
+        assert!(cadence.before_probe("10.0.0.1", &cfg).is_zero());
+        assert_eq!(cadence.probed_count, 4);
+    }
+
+    #[test]
+    fn score_records_round_trip() {
+        let dir = std::env::temp_dir().join(format!("edge-dns-test-{}-{}", std::process::id(), now_unix()));
+        let _ = fs::create_dir_all(&dir);
+        let cfg = Cfg { run: dir.to_string_lossy().to_string(), ..Cfg::load_default_for_test() };
+        let mut map = HashMap::new();
+        record_probe_fail(&mut map, "10.0.0.5");
+        record_probe_fail(&mut map, "10.0.0.5");
+        record_probe_ok(&mut map, "10.0.0.5", 1700000000);
+        record_probe_ok(&mut map, "10.0.0.6", 1700000000);
+        write_score_records(&cfg, "example.com", &map);
+        let loaded = read_score_records(&cfg, "example.com");
+        assert_eq!(loaded["10.0.0.5"].timeouts, 2);
+        assert_eq!(loaded["10.0.0.5"].succ, 1);
+        assert_eq!(loaded["10.0.0.6"].succ, 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn batch_sizes_respect_pool_tier() {
+        assert_eq!(small_batch_size(1), 1);
+        assert_eq!(small_batch_size(5), 3);
+        assert_eq!(small_batch_size(0), 0);
+        for remaining in 1..=20usize {
+            let size = large_batch_size(remaining);
+            assert!(size >= 1 && size <= remaining);
+            if remaining >= LARGE_BATCH_MAX as usize {
+                assert!(size >= LARGE_BATCH_MIN as usize && size <= LARGE_BATCH_MAX as usize);
+            }
+        }
+    }
 }
