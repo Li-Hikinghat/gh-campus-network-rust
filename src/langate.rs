@@ -100,8 +100,8 @@ impl Gate {
         run(&ins).1
     }
     pub fn block(&self) -> bool {
-        if !self.hold_rule("-C", "filter", "FORWARD") { if !self.hold_rule("-I", "filter", "FORWARD") { return false; } }
-        if !self.hold_rule("-C", "raw", "PREROUTING") { if !self.hold_rule("-I", "raw", "PREROUTING") { return false; } }
+        if !self.hold_rule("-C", "filter", "FORWARD") && !self.hold_rule("-I", "filter", "FORWARD") { return false; }
+        if !self.hold_rule("-C", "raw", "PREROUTING") && !self.hold_rule("-I", "raw", "PREROUTING") { return false; }
         true
     }
     pub fn ipv6(&self) -> bool {
@@ -110,9 +110,8 @@ impl Gate {
         Gate::insert("ip6tables", "raw", "PREROUTING", &["-i", &self.iface, "!", "-d", "ff02::/16", "-m", "addrtype", "!", "--dst-type", "LOCAL", "-j", "DROP"])
     }
     fn chain(&self, table: &str, chain: &str) -> bool {
-        if !iptables(&["-t", table, "-N", chain]).1 {
-            if !iptables(&["-t", table, "-F", chain]).1 { return false; }
-        }
+        if !iptables(&["-t", table, "-N", chain]).1
+            && !iptables(&["-t", table, "-F", chain]).1 { return false; }
         if table == "raw" {
             if !iptables(&["-t", "raw", "-A", chain, "-m", "addrtype", "--dst-type", "LOCAL,BROADCAST", "-j", "RETURN"]).1 { return false; }
             if !iptables(&["-t", "raw", "-A", chain, "-p", "tcp", "--dport", "80", "-m", "set", "!", "--match-set", AUTH_SET, "src", "-m", "set", "--match-set", PANEL_SET, "src", "-j", "RETURN"]).1 { return false; }
@@ -171,9 +170,8 @@ impl Gate {
         self.check()
     }
     pub fn update_panel(&mut self) {
-        if self.panel_ok() && self.redirect() {
-            if run_stdout("ipset", &["add", PANEL_SET, &self.net, "timeout", "25", "-exist"]).1 && !exists(MONITOR_STOPPED) { return; }
-        }
+        if self.panel_ok() && self.redirect()
+            && run_stdout("ipset", &["add", PANEL_SET, &self.net, "timeout", "25", "-exist"]).1 && !exists(MONITOR_STOPPED) { return; }
         let _ = run_stdout("ipset", &["flush", PANEL_SET]);
     }
     pub fn panel_ok(&self) -> bool {
@@ -193,7 +191,7 @@ impl Gate {
         }, None => return false };
         let now = match uptime_seconds() { Ok(v) => v, Err(_) => return false };
         let age = now - sample;
-        if age < -1 || age > 10 { return false; }
+        if !(-1..=10).contains(&age) { return false; }
         for path in ["/", "/generate_204"] {
             let url = format!("http://{}:{}{}", self.ip, GATE_PORT, path);
             match http_probe(&self.iface, &url) {
@@ -211,9 +209,8 @@ pub fn check_offload() -> bool {
             match v.trim() { "1" | "on" | "yes" | "true" | "enabled" => return false, _ => {} }
         }
     }
-    if let Ok(data) = fs::read_to_string("/sys/kernel/debug/hnat/hook_toggle") {
-        if data.to_lowercase().contains("enabled") { return false; }
-    }
+    if let Ok(data) = fs::read_to_string("/sys/kernel/debug/hnat/hook_toggle")
+        && data.to_lowercase().contains("enabled") { return false; }
     true
 }
 fn read_epoch() -> String { read_trim(EPOCH_FILE).unwrap_or_default().trim().to_string() }
@@ -241,7 +238,7 @@ fn http_probe(iface: &str, target: &str) -> Option<(String, i32, Option<String>)
         if let Some(pos) = low.find("location:") {
             let loc = line[pos + 9..].trim().to_string();
             if loc.starts_with("http://") || loc.starts_with("https://") { redirect = Some(loc); }
-            else if loc.starts_with('/') { if let Some(scheme_end) = target.find("://").and_then(|p| target[p+3..].find('/').map(|x| p+3+x)) { redirect = Some(format!("{}{}", &target[..scheme_end], loc)); } }
+            else if loc.starts_with('/') && let Some(scheme_end) = target.find("://").and_then(|p| target[p+3..].find('/').map(|x| p+3+x)) { redirect = Some(format!("{}{}", &target[..scheme_end], loc)); }
         }
     }
     if status == 0 || status >= 400 { return None; }

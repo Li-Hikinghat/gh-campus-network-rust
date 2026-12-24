@@ -53,7 +53,6 @@ pub fn write_atomic(path: &str, data: &str, mode: u32) -> Result<(), String> {
 }
 
 /// 运行命令并返回 stdout（失败时也返回已捕获输出，bool 表示是否成功）。
-
 pub fn run_stdout(name: &str, args: &[&str]) -> (String, bool) {
     match Command::new(name).args(args).output() {
         Ok(o) => (String::from_utf8_lossy(&o.stdout).into_owned(), o.status.success()),
@@ -180,7 +179,7 @@ pub fn service_field(raw: &str, svc: &str, instance: &str, key: &str) -> String 
         if let Some(stripped) = v.strip_prefix('"') {
             if let Some(end) = stripped.find('"') { return stripped[..end].to_string(); }
         } else {
-            let end = v.find(|c: char| c == ',' || c == '}' || c == '\n').unwrap_or(v.len());
+            let end = v.find([',', '}', '\n']).unwrap_or(v.len());
             return v[..end].trim().to_string();
         }
     }
@@ -194,7 +193,7 @@ pub fn interface_status_field(raw: &str, key: &str) -> String {
         if let Some(s) = v.strip_prefix('"') {
             if let Some(e) = s.find('"') { return s[..e].to_string(); }
         } else {
-            let e = v.find(|c: char| c == ',' || c == '}' || c == '\n').unwrap_or(v.len());
+            let e = v.find([',', '}', '\n']).unwrap_or(v.len());
             return v[..e].trim().to_string();
         }
     }
@@ -241,14 +240,13 @@ pub fn parse_default_route(out: &str) -> (String, String) {
 pub fn iface_ipv4_net(out: &str) -> Option<(String, String)> {
     for line in out.lines() {
         let f: Vec<&str> = line.split_whitespace().collect();
-        if let Some(pos) = f.iter().position(|x| *x == "inet") {
-            if pos + 1 < f.len() {
+        if let Some(pos) = f.iter().position(|x| *x == "inet")
+            && pos + 1 < f.len() {
                 let cidr = f[pos + 1];
                 if let Some(ip) = cidr.split('/').next() {
                     return Some((ip.to_string(), cidr.to_string()));
                 }
             }
-        }
     }
     None
 }

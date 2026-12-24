@@ -41,10 +41,10 @@ pub fn load_creds() -> Config {
     let urls = netstate::urls();
     c.check_urls = urls.join(" ");
     if c.check_urls.is_empty() { c.check_urls = netstate::DEFAULT_URL.to_string(); }
-    if let Some(v) = crate::util::uci_get(&format!("{}.main.interval", NAME)) { if !v.is_empty() { c.interval = num(&v, 60) as i32; } }
+    if let Some(v) = crate::util::uci_get(&format!("{}.main.interval", NAME)) && !v.is_empty() { c.interval = num(&v, 60) as i32; }
     if c.return_url.is_empty() { c.return_url = "http://connect.rom.miui.com/".into(); }
     if c.enabled.is_empty() { c.enabled = "1".into(); }
-    if let Some(v) = crate::util::uci_get(&format!("{}.main.max_fail", NAME)) { if !v.is_empty() { c.max_fail = num(&v, 8) as i32; } }
+    if let Some(v) = crate::util::uci_get(&format!("{}.main.max_fail", NAME)) && !v.is_empty() { c.max_fail = num(&v, 8) as i32; }
     c
 }
 fn logf(msg: &str) {
@@ -130,8 +130,8 @@ pub fn keep_auth_evidence(cfg: &Config, http_code: &str, mut pr: String, mut tag
         bytes = data.len();
         if bytes > 0 { let red = redact_secrets(&String::from_utf8_lossy(&data), true); let _ = write_file(&format!("{}.body", base), &red); }
     }
-    if let Ok(red) = fs::read_to_string(&hdr_path) {
-        if !red.is_empty() {
+    if let Ok(red) = fs::read_to_string(&hdr_path)
+        && !red.is_empty() {
             let red = redact_secrets(&red, true);
             let _ = write_file(&format!("{}.hdr", base), &red);
             for line in red.lines() {
@@ -143,7 +143,6 @@ pub fn keep_auth_evidence(cfg: &Config, http_code: &str, mut pr: String, mut tag
                 }
             }
         }
-    }
     let http_str = if http_code.is_empty() { "none" } else { http_code };
     let pr_str = if pr.is_empty() { "timeout" } else { &pr };
     let meta = format!("time={}\nhttp={} probe={} body_bytes={}\niface={} ip={} gw={}\nportal={} acname={} vlan={}\nlocation={}\n",
@@ -153,12 +152,11 @@ pub fn keep_auth_evidence(cfg: &Config, http_code: &str, mut pr: String, mut tag
     if let Ok(rd) = fs::read_dir(&dir) {
         for e in rd.flatten() {
             let n = e.file_name().to_string_lossy().into_owned();
-            if n.starts_with("auth-") && n.ends_with(".meta") {
-                if let Ok(m) = e.metadata() { if let Ok(t) = m.modified() { metas.push((e.path().to_string_lossy().into_owned(), t)); } }
-            }
+            if n.starts_with("auth-") && n.ends_with(".meta")
+                && let Ok(m) = e.metadata() && let Ok(t) = m.modified() { metas.push((e.path().to_string_lossy().into_owned(), t)); }
         }
     }
-    metas.sort_by(|a, b| b.1.cmp(&a.1));
+    metas.sort_by_key(|entry| std::cmp::Reverse(entry.1));
     for (p, _) in metas.iter().skip(AUTH_KEEP) {
         let stem = p.trim_end_matches(".meta");
         let _ = fs::remove_file(format!("{}.body", stem)); let _ = fs::remove_file(format!("{}.hdr", stem)); let _ = fs::remove_file(p);
@@ -225,7 +223,7 @@ fn post_login(cfg: &Config) -> bool {
     logf(&format!("login attempt: user={} ip={} http={}", mask_id(&cfg.userid), ip, http_str));
     thread::sleep(Duration::from_secs(3));
     let p = probe(cfg);
-    if p == "204" { logf("authenticated OK (probe 204)"); let _ = fs::remove_file(&format!("/tmp/{}.hdr", NAME)); let _ = fs::remove_file(&last_path); return true; }
+    if p == "204" { logf("authenticated OK (probe 204)"); let _ = fs::remove_file(format!("/tmp/{}.hdr", NAME)); let _ = fs::remove_file(&last_path); return true; }
     let pstr = if p.is_empty() { "timeout".to_string() } else { p.clone() };
     logf(&format!("still blocked after login (probe {})", pstr));
     keep_auth_evidence(cfg, &code, p, "".into());
@@ -250,26 +248,23 @@ fn lock_clean(mode: &str) {
         if pid != std::process::id().to_string() { return; }
     } else {
         let pid_valid = !pid.is_empty() && !pid.starts_with('0') && pid.bytes().all(|b| b.is_ascii_digit());
-        if pid_valid {
-            if let Ok(pidn) = pid.parse::<i32>() {
-                if Path::new(&format!("/proc/{}", pidn)).exists() {
+        if pid_valid
+            && let Ok(pidn) = pid.parse::<i32>()
+                && Path::new(&format!("/proc/{}", pidn)).exists() {
                     let current = proc_start_ticks(pidn).map(|t| t.to_string()).unwrap_or_default();
                     if start.is_empty() || current.is_empty() || start == current { return; }
                 }
-            }
-        }
         let up_s = lock_uptime_int();
         let up: Option<i64> = up_s.parse::<i64>().ok();
         let stamp_uptime_path = format!("{}/uptime", dir);
         let stamp_up_s = read_first_field(&stamp_uptime_path).unwrap_or_default();
         let stamp_up: Option<i64> = stamp_up_s.parse::<i64>().ok();
         let mut stale = false;
-        if let (Some(u), Some(st)) = (up, stamp_up) {
-            if st >= 0 && st <= u { stale = st < u - LOCK_STALE; }
-        }
+        if let (Some(u), Some(st)) = (up, stamp_up)
+            && st >= 0 && st <= u { stale = st < u - LOCK_STALE; }
         if !stale {
             // 兼容旧版 ts；或者 uptime 字段缺失/尚未写入时看 ts
-            let need_fallback = match (up, stamp_up) { (Some(_), Some(st)) if st >= 0 => false, _ => true };
+            let need_fallback = !matches!((up, stamp_up), (Some(_), Some(st)) if st >= 0);
             if need_fallback {
                 let ts_path = format!("{}/ts", dir);
                 let now_ts = now_unix();
@@ -278,7 +273,7 @@ fn lock_clean(mode: &str) {
                 match ts_val {
                     Some(v) if v > 0 && v <= now_ts => { stale = v < now_ts - LOCK_STALE; }
                     _ => {
-                        for name in ["uptime", "ts"] { if let Ok(m) = fs::symlink_metadata(format!("{}/{}", dir, name)) { if m.file_type().is_symlink() { return; } } }
+                        for name in ["uptime", "ts"] { if let Ok(m) = fs::symlink_metadata(format!("{}/{}", dir, name)) && m.file_type().is_symlink() { return; } }
                         if !up_s.is_empty() { let _ = write_file(&stamp_uptime_path, &format!("{}\n", up_s)); }
                         else { let _ = write_file(&ts_path, &format!("{}\n", now_ts)); }
                         return;
@@ -295,7 +290,7 @@ pub struct Locker { pub locked: bool }
 impl Locker {
     pub fn take(&mut self) -> bool {
         let dir = lock_path();
-        if let Ok(m) = fs::symlink_metadata(&dir) { if m.is_dir() { lock_clean("stale"); } }
+        if let Ok(m) = fs::symlink_metadata(&dir) && m.is_dir() { lock_clean("stale"); }
         if fs::create_dir(&dir).is_err() { return false; }
         let start = proc_start_ticks(std::process::id() as i32).map(|t| t.to_string()).unwrap_or_default();
         if fs::OpenOptions::new().write(true).create_new(true).open(format!("{}/pid", dir)).is_err() { return false; }
@@ -319,7 +314,7 @@ pub fn run(force_arg: bool) -> i32 {
     if !cfg.quiet_start.is_empty() { logf(&format!("quiet hours: {}-{} (no login attempts)", cfg.quiet_start, cfg.quiet_end)); }
     beat();
     loop {
-        if let Ok(m) = fs::symlink_metadata(lock_path()) { if m.is_dir() { lock_clean("stale"); } }
+        if let Ok(m) = fs::symlink_metadata(lock_path()) && m.is_dir() { lock_clean("stale"); }
         cfg = load_creds(); beat(); let lg = langate::Gate::default();
         if cfg.enabled != "1" { let _ = lg.revoke(); logf("disabled in config, idling"); nap(60); continue; }
         if iface_ip(&cfg).is_empty() { let _ = lg.revoke(); logf(&format!("waiting for IPv4 on {} (link not ready yet)", cfg.iface)); nap(10); continue; }

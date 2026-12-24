@@ -116,7 +116,7 @@ fn cmd_check(args: &[String]) -> i32 {
 }
 fn cmd_net_guardian(args: &[String]) -> i32 {
     let role = args.first().map(|s| s.as_str()).unwrap_or("");
-    let rest = if args.is_empty() { &args[..] } else { &args[1..] };
+    let rest = if args.is_empty() { args } else { &args[1..] };
     match role {
         "guard" => { let mut g = guard::Guard::new(guard::Options::load()); g.run() }
         "gate" => disguise::run(rest),

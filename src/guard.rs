@@ -100,12 +100,11 @@ impl Guard {
     fn mark_failure(&mut self, device: &str, probe_code: &str) {
         let mut word = "degraded";
         self.portal_fresh = false;
-        if probe_code == "000" || probe_code.is_empty() {
-            if !device.is_empty() {
+        if (probe_code == "000" || probe_code.is_empty())
+            && !device.is_empty() {
                 self.portal_reach(device);
                 if self.portal_state == "alive" { word = "curfew"; }
             }
-        }
         if !self.degraded || self.state_word != word {
             self.degraded = true; self.state_word = word.into();
             let _ = write_file(&self.opt.state_path, &format!("{}\n", word));
@@ -177,15 +176,14 @@ impl Guard {
         let lg = langate::Gate::default(); let _ = lg.revoke();
         logf(&format!("started on {} (gap {}-{}s random, {}-{}s while failing, {}-{}s when degraded; {} strikes -> DEGRADED or CURFEW, route changes disabled)",
             langate::device("campus"), self.opt.ok_min, self.opt.ok_max, self.opt.fast_min, self.opt.fast_max, self.opt.deg_min, self.opt.deg_max, self.opt.dead_limit));
-        if let Ok(m) = fs::metadata(&self.opt.state_path) {
-            if !m.is_dir() {
+        if let Ok(m) = fs::metadata(&self.opt.state_path)
+            && !m.is_dir() {
                 self.degraded = true;
                 let data = fs::read_to_string(&self.opt.state_path).unwrap_or_default().replace(['\r', '\n'], "");
                 let word = if data == "curfew" || data == "degraded" { data } else { "degraded".into() };
                 self.state_word = word;
                 logf(&format!("started in marked state ({}, stale {} from before restart), will keep probing", self.state_word, self.opt.state_path));
             }
-        }
         loop { self.step(&lg); }
     }
 }

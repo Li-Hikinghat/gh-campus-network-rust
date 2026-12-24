@@ -129,3 +129,4 @@ git push --force --all && git push --force --tags
 - 本仓库所有代码的编译（含本地校验、测试与发布构建）**必须**在云电脑上完成，不得在开发机或其他环境编译。
 - 必须使用**最新稳定版 Rust**（即 `rustup` 的 `stable` 最新稳定版）编译：编译前先在云电脑执行 `rustup update stable`，并用 `rustc --version` 确认已更新到最新版本；禁止使用旧工具链或固定旧版本编译。
 - 标准构建命令：`cargo build --release --locked`；交叉编译路由器固件使用 `scripts/build-router.sh`。提交前须在云电脑上用最新稳定版编译通过。
+- 编译必须零报错，且 Clippy 告警同样视为报错：`cargo build --release --locked`、`cargo test --locked` 与 `cargo clippy --locked --all-targets -- -D warnings` 必须全部通过。只要存在任何编译报错或 Clippy 告警，代码就不算通过，必须一直修改到全部清零后才能提交或交付。

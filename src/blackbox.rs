@@ -150,10 +150,10 @@ fn enforce_quota(cfg: &Cfg, adir: &str, total_kb: i64, keep: &str) {
         for e in rd.flatten() {
             let name = e.file_name().to_string_lossy().into_owned();
             if !name.starts_with(&prefix) { continue; }
-            if let Ok(m) = e.metadata() { if let Ok(t) = m.modified() { files.push((e.path().to_string_lossy().into_owned(), t, ((m.len() as i64) + 1023) / 1024)); } }
+            if let Ok(m) = e.metadata() && let Ok(t) = m.modified() { files.push((e.path().to_string_lossy().into_owned(), t, ((m.len() as i64) + 1023) / 1024)); }
         }
     }
-    files.sort_by(|a, b| a.1.cmp(&b.1));
+    files.sort_by_key(|a| a.1);
     let mut total: i64 = files.iter().map(|f| f.2).sum();
     for (p, _, sz) in files {
         if total <= quota_kb { break; }
@@ -236,7 +236,7 @@ fn snapshot(cfg: &Cfg, reason: &str) -> i32 {
         head_lines(&run_combined("iptables", &["-S", "FORWARD"]), 40), head_lines(&run_combined("iptables", &["-t", "nat", "-S", "POSTROUTING"]), 20)));
     write_section(&format!("{}/ubus.txt", tmp), &format!("### campus\n{}\n### wan\n{}\n", run_combined("ubus", &["call", "network.interface.campus", "status"]), run_combined("ubus", &["call", "network.interface.wan", "status"])));
     let mut fds = String::new();
-    if let Some(pid) = pids.first() { if let Ok(rd) = fs::read_dir(format!("/proc/{}/fd", pid)) { fds = format!("{}\n", rd.count()); } }
+    if let Some(pid) = pids.first() && let Ok(rd) = fs::read_dir(format!("/proc/{}/fd", pid)) { fds = format!("{}\n", rd.count()); }
     write_section(&format!("{}/proc.txt", tmp), &format!("### ps\n{}\n### free\n{}\n### df\n{}\n### ua3f fds\n{}", run_combined("ps", &["w"]), run_combined("free", &[]), run_combined("df", &["-h"]), fds));
     write_section(&format!("{}/dmesg.txt", tmp), &tail_lines(&run_combined("dmesg", &[]), 200));
     let auth_lines: Vec<&str> = logread.lines().filter(|l| l.contains("ua3f") || l.contains("campus-drcom") || l.contains("guardian-guard")).collect();
@@ -250,7 +250,7 @@ fn snapshot(cfg: &Cfg, reason: &str) -> i32 {
     if fs::read_dir(format!("{}/auth", tmp)).map(|rd| rd.count() == 0).unwrap_or(false) { let _ = fs::remove_dir_all(format!("{}/auth", tmp)); }
     if !non_empty_file(&format!("{}/meta.txt", tmp)) || !scrub_dir(Path::new(&tmp)) { let _ = fs::remove_dir_all(&tmp); logf("SNAPSHOT FAILED: 无法生成或脱敏快照"); return 1; }
     let prev = format!("{}/.prev.{}", DIR, std::process::id());
-    if is_dir(LAST) { if fs::rename(LAST, &prev).is_err() { let _ = fs::remove_dir_all(&tmp); return 1; } }
+    if is_dir(LAST) && fs::rename(LAST, &prev).is_err() { let _ = fs::remove_dir_all(&tmp); return 1; }
     if fs::rename(&tmp, LAST).is_err() { if is_dir(&prev) { let _ = fs::rename(&prev, LAST); } return 1; }
     let _ = fs::remove_dir_all(&prev);
     logf(&format!("SNAPSHOT {} -> {}", reason, LAST));

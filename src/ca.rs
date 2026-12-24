@@ -77,14 +77,12 @@ pub fn run(args: &[String]) -> i32 {
         if let Ok(rd) = fs::read_dir(&certs_dir) {
             for e in rd.flatten() {
                 let p = e.path();
-                if p.extension().map(|x| x == "0").unwrap_or(false) {
-                    if let Ok(target) = fs::read_link(&p) {
+                if p.extension().map(|x| x == "0").unwrap_or(false)
+                    && let Ok(target) = fs::read_link(&p) {
                         let target_name = target.file_name().map(|x| x.to_string_lossy().into_owned()).unwrap_or_default();
-                        if target_name == format!("{}.crt", cn.replace(' ', "_")) || target.to_string_lossy().ends_with(&format!("{}.crt", cn.replace(' ', "_"))) {
-                            if fs::remove_file(&p).is_ok() { println!("  removed link {}", p.display()); }
-                        }
+                        if (target_name == format!("{}.crt", cn.replace(' ', "_")) || target.to_string_lossy().ends_with(&format!("{}.crt", cn.replace(' ', "_"))))
+                            && fs::remove_file(&p).is_ok() { println!("  removed link {}", p.display()); }
                     }
-                }
             }
         }
     }
