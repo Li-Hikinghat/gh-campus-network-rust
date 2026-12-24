@@ -18,7 +18,8 @@ pub fn sample() -> String {
     let ttl = num(&env::var("DIAG_INTERVAL").unwrap_or_default(), 30) + num(&env::var("DIAG_JITTER").unwrap_or_default(), 10) + 5;
     let p_def = netstate::shared(&netstate::cache_path(), &urls, 6, ttl);
     let pcage = netstate::cache_age(&netstate::cache_path()).map(|a| a.to_string()).unwrap_or_else(|| "none".into());
-    let dns = match run_stdout("nslookup", &["www.baidu.com", "223.5.5.5"]) { (_, ok) => if ok { "ok" } else { "fail" } };
+    let (_, dns_ok) = run_stdout("nslookup", &["www.baidu.com", "223.5.5.5"]);
+    let dns = if dns_ok { "ok" } else { "fail" };
     let mut ua3f = "DOWN".to_string();
     let pids = pidof("ua3f");
     if let Some(pid) = pids.first() {
@@ -34,7 +35,7 @@ pub fn sample() -> String {
     let mut arp = "none".to_string();
     if !gw.is_empty() {
         let (out, ok) = run_stdout("ip", &["neigh", "show", &gw]);
-        if ok { if let Some(last) = out.split_whitespace().last() { arp = last.to_string(); } }
+        if ok && let Some(last) = out.split_whitespace().last() { arp = last.to_string(); }
     }
     let mut ppe = "na".to_string();
     if let Ok(data) = fs::read_to_string("/sys/kernel/debug/hnat/hnat_stats") {

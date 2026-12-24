@@ -261,15 +261,14 @@ fn rebuild_hosts(cfg: &Cfg, state: &[(String, String)], pools: &[(String, Vec<St
     let now = now_unix();
     for (host, ip) in state {
         let mut out_ips = vec![ip.clone()];
-        if cfg.multi_a_max_age != 0 {
-            if let Some((_, ips)) = pools.iter().find(|(h, _)| h == host) {
+        if cfg.multi_a_max_age != 0
+            && let Some((_, ips)) = pools.iter().find(|(h, _)| h == host) {
                 for cand in ips {
                     if cand == ip || out_ips.contains(cand) { continue; }
                     let recent = scores.iter().any(|(h, i, ts, ok)| h == host && i == cand && *ok == 1 && (cfg.multi_a_max_age < 0 || now - *ts <= cfg.multi_a_max_age));
                     if recent { out_ips.push(cand.clone()); }
                 }
             }
-        }
         for i in out_ips { lines.push(format!("{} {}", i, host)); }
     }
     let content = lines.join("\n") + "\n";
@@ -280,8 +279,21 @@ fn rebuild_hosts(cfg: &Cfg, state: &[(String, String)], pools: &[(String, Vec<St
     let _ = run_stdout("/etc/init.d/dnsmasq", &["reload"]);
     let _ = run_stdout("killall", &["-HUP", "dnsmasq"]);
 }
-fn status_line(host: &str, st: &str, ip: &str, n: i64, c: i64, sc: i64, iv: i64, po: usize, ts: i64) -> String {
-    format!("{{\"h\":\"{}\",\"st\":\"{}\",\"ip\":\"{}\",\"n\":{},\"c\":{},\"sc\":{},\"iv\":{},\"po\":{},\"v\":1,\"ts\":{},\"ch\":\"neutral\",\"cv\":0}}", host, st, ip, n, c, sc, iv, po, ts)
+struct StatusRow<'a> {
+    host: &'a str,
+    state: &'a str,
+    ip: &'a str,
+    fail_count: i64,
+    changed_count: i64,
+    score: i64,
+    interval: i64,
+    pool_count: usize,
+    timestamp: i64,
+}
+
+fn status_line(row: &StatusRow) -> String {
+    format!("{{\"h\":\"{}\",\"st\":\"{}\",\"ip\":\"{}\",\"n\":{},\"c\":{},\"sc\":{},\"iv\":{},\"po\":{},\"v\":1,\"ts\":{},\"ch\":\"neutral\",\"cv\":0}}",
+        row.host, row.state, row.ip, row.fail_count, row.changed_count, row.score, row.interval, row.pool_count, row.timestamp)
 }
 fn silent_all(cfg: &Cfg, rules: &[Rule], st_word: &str) {
     if cfg.dry { return; }
@@ -290,7 +302,7 @@ fn silent_all(cfg: &Cfg, rules: &[Rule], st_word: &str) {
     for r in rules {
         let ip = state.iter().find(|(h, _)| h == &r.host).map(|(_, i)| i.clone()).unwrap_or_default();
         let po = pools.iter().find(|(h, _)| h == &r.host).map(|(_, p)| p.len()).unwrap_or(0);
-        buf.push_str(&status_line(&r.host, st_word, &ip, 0, 0, 0, cfg.iv_init, po, now)); buf.push('\n'); count += 1;
+        buf.push_str(&status_line(&StatusRow { host: &r.host, state: st_word, ip: &ip, fail_count: 0, changed_count: 0, score: 0, interval: cfg.iv_init, pool_count: po, timestamp: now })); buf.push('\n'); count += 1;
     }
     if count > 0 { let _ = write_atomic(&cfg.status, &buf, 0o644); }
 }
@@ -453,7 +465,7 @@ fn round(cfg: &Cfg) -> i32 {
     if cfg.dry { cfg.say("dry round"); }
     if !exists(&cfg.conf) { cfg.log(&format!("missing {}", cfg.conf)); return 1; }
     let rules = read_rules(cfg);
-    if cfg.night_quiet != "" {
+    if !cfg.night_quiet.is_empty() {
         let hour = local_time("%H").parse::<i32>().unwrap_or(-1);
         let (qs, qe) = parse_quiet(&cfg.night_quiet);
         if (qs <= qe && hour >= qs && hour <= qe) || (qs > qe && (hour >= qs || hour <= qe)) { silent_all(cfg, &rules, "silent"); return 0; }
@@ -479,7 +491,7 @@ fn round(cfg: &Cfg) -> i32 {
             for ip in &r.cands { if !pool.contains(ip) { pool.push(ip.clone()); } }
             if pool.len() > cfg.pool_max.min(r.cands.len()) { pool.truncate(cfg.pool_max); }
         }
-        if pool.is_empty() { status.push_str(&status_line(&r.host, "dead", "", 0, 0, 0, cfg.iv_init, 0, now)); status.push('\n'); continue; }
+        if pool.is_empty() { status.push_str(&status_line(&StatusRow { host: &r.host, state: "dead", ip: "", fail_count: 0, changed_count: 0, score: 0, interval: cfg.iv_init, pool_count: 0, timestamp: now })); status.push('\n'); continue; }
         let mut best: Option<(i64, String, i64, i64)> = None; // score lat sc
         let mut reachable = 0i64; let mut fail = 0i64;
 
@@ -515,12 +527,11 @@ fn round(cfg: &Cfg) -> i32 {
                 reachable += 1;
                 let mut sc = (score_lat(outcome.lat, cfg) * cfg.w_lat + 50.0 * cfg.w_spd) / 100.0;
                 let mut measured = None;
-                if pool.len() > 1 {
-                    if let Some((mlat, spd)) = measure_ip(r, &outcome.ip, cfg.measure_timeout, cfg.measure_bytes) {
+                if pool.len() > 1
+                    && let Some((mlat, spd)) = measure_ip(r, &outcome.ip, cfg.measure_timeout, cfg.measure_bytes) {
                         measured = Some(mlat);
                         sc = (score_lat(mlat, cfg) * cfg.w_lat + score_spd(spd, cfg) * cfg.w_spd) / 100.0;
                     }
-                }
                 record_probe_ok(&mut records, &outcome.ip, now);
                 scores.push((r.host.clone(), outcome.ip.clone(), now, 1));
                 let sc_i = sc.round() as i64;
@@ -539,7 +550,7 @@ fn round(cfg: &Cfg) -> i32 {
             let mut extra: Vec<String> = Vec::new();
             for src in [&cfg.doh, &cfg.doh_aliyun] {
                 for ip in doh_query(src, &r.host) { if !pool.contains(&ip) && !extra.contains(&ip) { extra.push(ip); } }
-                if extra.len() >= 4 && pool.len() + extra.len() >= cfg.pool_min { if best.is_some() { break; } }
+                if extra.len() >= 4 && pool.len() + extra.len() >= cfg.pool_min && best.is_some() { break; }
             }
             if best.is_none() {
                 for ip in &extra {
@@ -575,7 +586,12 @@ fn round(cfg: &Cfg) -> i32 {
         write_score_records(cfg, &r.host, &records);
         // 池修剪/扩展保持边界
         if pool.len() > cfg.pool_max { let keep = best.as_ref().map(|b| b.1.clone()); pool.retain(|ip| Some(ip) == keep.as_ref()); for ip in &extra_keep(&r.cands, &pool, cfg.pool_max - pool.len().min(cfg.pool_max)) { if !pool.contains(ip) { pool.push(ip.clone()); } } pool.truncate(cfg.pool_max); }
-        if best.is_none() && pool.len() < cfg.pool_min && !r.cands.is_empty() { for ip in &r.cands { if !pool.contains(ip) { pool.push(ip.clone()); } if pool.len() >= cfg.pool_min { break; } } }
+        if best.is_none() && pool.len() < cfg.pool_min && !r.cands.is_empty() {
+            for ip in &r.cands {
+                if !pool.contains(ip) { pool.push(ip.clone()); }
+                if pool.len() >= cfg.pool_min { break; }
+            }
+        }
         pools.retain(|(h, _)| h != &r.host); pools.push((r.host.clone(), pool.clone()));
         if let Some((sc, ip, _lat, _)) = best {
             let prev = state.iter().find(|(h, _)| h == &r.host).map(|(_, i)| i.clone());
@@ -583,11 +599,11 @@ fn round(cfg: &Cfg) -> i32 {
             if let Some(p) = state.iter_mut().find(|(h, _)| h == &r.host) { p.1 = ip.clone(); } else { state.push((r.host.clone(), ip.clone())); }
             let st = if changed { "switched" } else { "ok" };
             cfg.say(&format!("status {} {} {} sc={} po={}", r.host, st, ip, sc, pool.len()));
-            status.push_str(&status_line(&r.host, st, &ip, fail, if changed { 1 } else { 0 }, sc, cfg.iv_init, pool.len(), now)); status.push('\n');
+            status.push_str(&status_line(&StatusRow { host: &r.host, state: st, ip: &ip, fail_count: fail, changed_count: if changed { 1 } else { 0 }, score: sc, interval: cfg.iv_init, pool_count: pool.len(), timestamp: now })); status.push('\n');
             if changed { cfg.log(&format!("pin {} -> {} ({} reachable, {} failed)", r.host, ip, reachable, fail)); }
         } else {
             cfg.say(&format!("status {} dead ip= po={}", r.host, pool.len()));
-            status.push_str(&status_line(&r.host, "dead", "", fail, 0, 0, cfg.iv_init, pool.len(), now)); status.push('\n');
+            status.push_str(&status_line(&StatusRow { host: &r.host, state: "dead", ip: "", fail_count: fail, changed_count: 0, score: 0, interval: cfg.iv_init, pool_count: pool.len(), timestamp: now })); status.push('\n');
             cfg.log(&format!("all candidates unreachable for {} ({} failed)", r.host, fail));
         }
     }

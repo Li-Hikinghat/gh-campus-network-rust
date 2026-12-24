@@ -83,7 +83,7 @@ fn install_binary() -> Result<(), String> {
     let tmp = format!("/usr/bin/.campusnet.new.{}", std::process::id());
     fs::write(&tmp, &src).map_err(|e| format!("写入失败: {}", e))?;
     fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755)).map_err(|e| format!("chmod 失败: {}", e))?;
-    if let Ok(cur) = fs::read("/usr/bin/campusnet") { if cur == src { let _ = fs::remove_file(&tmp); return Ok(()); } }
+    if let Ok(cur) = fs::read("/usr/bin/campusnet") && cur == src { let _ = fs::remove_file(&tmp); return Ok(()); }
     fs::rename(&tmp, "/usr/bin/campusnet").map_err(|e| format!("替换 /usr/bin/campusnet 失败: {}", e))?;
     Ok(())
 }
@@ -93,9 +93,8 @@ fn guard_running() -> bool {
 }
 
 fn move_once(src: &str, dst: &str) {
-    if Path::new(src).is_file() && !Path::new(dst).exists() {
-        if fs::rename(src, dst).is_ok() { println!("  已迁移 {} -> {}", src, dst); }
-    }
+    if Path::new(src).is_file() && !Path::new(dst).exists()
+        && fs::rename(src, dst).is_ok() { println!("  已迁移 {} -> {}", src, dst); }
 }
 
 // 旧看护服务与数据迁移：四个看门狗合并改名后，升级时停旧服务、搬数据、改配置键、删旧文件。
@@ -117,25 +116,23 @@ fn migrate_legacy() {
             }
         }
     }
-    if uci_get("firewall.disguise_gate").is_some() {
-        if run_stdout("uci", &["-q", "delete", "firewall.disguise_gate"]).1 && uci_commit_ok("firewall") {
+    if uci_get("firewall.disguise_gate").is_some()
+        && run_stdout("uci", &["-q", "delete", "firewall.disguise_gate"]).1 && uci_commit_ok("firewall") {
             println!("  已删除旧的 firewall.disguise_gate include");
         }
-    }
     let _ = fs::remove_file("/etc/disguise-gate.dsh");
 
     // 数据与配置改名：只在新名字不存在时搬，避免覆盖已有内容
-    if is_dir("/overlay/wb-blackbox") && !exists("/overlay/guardian-box") {
-        if fs::rename("/overlay/wb-blackbox", "/overlay/guardian-box").is_ok() {
+    if is_dir("/overlay/wb-blackbox") && !exists("/overlay/guardian-box")
+        && fs::rename("/overlay/wb-blackbox", "/overlay/guardian-box").is_ok() {
             println!("  已迁移 /overlay/wb-blackbox -> /overlay/guardian-box");
         }
-    }
     move_once("/etc/wb-blackbox.conf", "/etc/guardian-box.conf");
     move_once("/etc/wb-blackbox.heal", "/etc/guardian-box.heal");
     move_once("/etc/probe-watchdog.conf", "/etc/guardian-check.conf");
     // 旧配置键没有角色前缀，改名后会被新程序忽略，这里一并改成 BOX_*
-    if Path::new("/etc/guardian-box.conf").is_file() {
-        if let Ok(old) = fs::read_to_string("/etc/guardian-box.conf") {
+    if Path::new("/etc/guardian-box.conf").is_file()
+        && let Ok(old) = fs::read_to_string("/etc/guardian-box.conf") {
             let mut new_lines: Vec<String> = Vec::new();
             for line in old.lines() {
                 let mut l = line.to_string();
@@ -150,12 +147,10 @@ fn migrate_legacy() {
             if old.ends_with('\n') { text.push('\n'); }
             let _ = fs::write("/etc/guardian-box.conf", text.as_bytes());
         }
-    }
-    if uci_get("campus-drcom.main.auth_dir").map(|s| s.trim().to_string()).unwrap_or_default() == "/overlay/wb-blackbox/auth" {
-        if uci_set_ok("campus-drcom.main.auth_dir=/overlay/guardian-box/auth") && uci_commit_ok("campus-drcom") {
+    if uci_get("campus-drcom.main.auth_dir").map(|s| s.trim().to_string()).unwrap_or_default() == "/overlay/wb-blackbox/auth"
+        && uci_set_ok("campus-drcom.main.auth_dir=/overlay/guardian-box/auth") && uci_commit_ok("campus-drcom") {
             println!("  已更新 campus-drcom 的留档目录");
         }
-    }
     // 归档目录与归档文件名跟着改名（电脑上看到的名字也一起换）
     let mut archive_base = String::new();
     if let Ok(data) = fs::read_to_string("/etc/guardian-box.conf") {
@@ -166,9 +161,8 @@ fn migrate_legacy() {
     if !archive_base.is_empty() {
         let old_dir = format!("{}/wb-blackbox", archive_base);
         let new_dir = format!("{}/guardian-box", archive_base);
-        if is_dir(&old_dir) && !is_dir(&new_dir) {
-            if fs::rename(&old_dir, &new_dir).is_ok() { println!("  已迁移归档目录 {} -> {}", old_dir, new_dir); }
-        }
+        if is_dir(&old_dir) && !is_dir(&new_dir)
+            && fs::rename(&old_dir, &new_dir).is_ok() { println!("  已迁移归档目录 {} -> {}", old_dir, new_dir); }
         if is_dir(&new_dir) {
             if let Ok(rd) = fs::read_dir(&new_dir) {
                 for e in rd.flatten() {
@@ -219,11 +213,10 @@ fn rollback_switch(old_metric: &Option<String>, old_default: &Option<String>, ro
             eprintln!("  !! 自动回滚失败，请从 LAN 核对当前路由和 /etc/config/network.bak.{}", ts);
         }
     }
-    if !guard_was_running {
-        if !run_stdout("/etc/init.d/guardian-guard", &["stop"]).1 {
+    if !guard_was_running
+        && !run_stdout("/etc/init.d/guardian-guard", &["stop"]).1 {
             eprintln!("  !! 停止看门狗失败");
         }
-    }
 }
 
 pub fn install(args: &[String]) -> i32 {

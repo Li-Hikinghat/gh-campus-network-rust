@@ -33,14 +33,12 @@ impl Runner {
         let stamp = format!("/tmp/guardian-check.{}.stamp", key);
         if let Ok(last) = read_trim(&stamp) {
             let last = last.trim();
-            if !last.is_empty() && !last.is_empty() && last.bytes().all(|b| b.is_ascii_digit()) && last.len() <= 18 {
-                if let Ok(last_n) = last.parse::<i64>() {
-                    if last_n <= up && up - last_n < RESTART_GAP {
+            if !last.is_empty() && !last.is_empty() && last.bytes().all(|b| b.is_ascii_digit()) && last.len() <= 18
+                && let Ok(last_n) = last.parse::<i64>()
+                    && last_n <= up && up - last_n < RESTART_GAP {
                         self.say(&format!("{} 仍异常（{}），{}s 前已恢复过，跳过", key, reason, up - last_n));
                         return;
                     }
-                }
-            }
         }
         if self.check { self.say(&format!("{} 需要 {}（{}），仅检查", key, action, reason)); return; }
         self.say(&format!("{} {}：{}", action, key, reason));
@@ -75,23 +73,18 @@ impl Runner {
         let prev = format!("/tmp/guardian-check.{}.sample", name);
         if let Ok(data) = fs::read_to_string(&prev) {
             let f: Vec<&str> = data.split_whitespace().collect();
-            if f.len() >= 4 && f[0].bytes().all(|b| b.is_ascii_digit()) && f[2].bytes().all(|b| b.is_ascii_digit()) && f[3].bytes().all(|b| b.is_ascii_digit()) {
-                if let (Ok(old_up), Ok(old_age), Ok(old_now)) = (f[0].parse::<i64>(), f[2].parse::<i64>(), f[3].parse::<i64>()) {
-                    if up >= old_up {
+            if f.len() >= 4 && f[0].bytes().all(|b| b.is_ascii_digit()) && f[2].bytes().all(|b| b.is_ascii_digit()) && f[3].bytes().all(|b| b.is_ascii_digit())
+                && let (Ok(old_up), Ok(old_age), Ok(old_now)) = (f[0].parse::<i64>(), f[2].parse::<i64>(), f[3].parse::<i64>())
+                    && up >= old_up {
                         let elapsed = up - old_up;
                         if f[1] == t_str { age = old_age + elapsed; }
                         else if now - old_now - elapsed > 5 && age > max { age = 0; }
                     }
-                }
-            }
         }
-        if age > max && !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()) {
-            if let Ok(pidn) = pid.parse::<i32>() {
-                if let Ok(start) = proc_start_ticks(pidn) {
-                    if up - start / 100 <= max { age = 0; }
-                }
-            }
-        }
+        if age > max && !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit())
+            && let Ok(pidn) = pid.parse::<i32>()
+                && let Ok(start) = proc_start_ticks(pidn)
+                    && up - start / 100 <= max { age = 0; }
         let age = age.max(0);
         if !self.check { let _ = write_file(&prev, &format!("{} {} {} {}\n", up, t_str, age, now)); }
         Some(age)
@@ -111,11 +104,9 @@ impl Runner {
         if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.' || b == b'-') { return; }
         if max < 0 { self.say(&format!("{} 心跳阈值无效", name)); return; }
         if !self.has_rc_link(name) { return; }
-        if name == "campus-drcom" {
-            if let Some(en) = uci_get("campus-drcom.main.enabled") {
-                if matches!(en.trim(), "0" | "off" | "false" | "no" | "disabled") { return; }
-            }
-        }
+        if name == "campus-drcom"
+            && let Some(en) = uci_get("campus-drcom.main.enabled")
+                && matches!(en.trim(), "0" | "off" | "false" | "no" | "disabled") { return; }
         if name == "monitor" && exists("/tmp/monitor-stopped") { return; }
         let svc = match self.load_service(name) { Some(s) => s, None => { self.say(&format!("{} 无法读取 procd 状态，跳过", name)); return; } };
         let mut instance = "instance1";
@@ -146,11 +137,10 @@ impl Runner {
     pub fn run(&self) -> i32 {
         let up = match uptime_seconds() { Ok(v) if v >= 0 => v, _ => { self.say("缺少 uptime 或 jsonfilter，本轮跳过"); return 1; } };
         if !look_path("jsonfilter") { self.say("缺少 uptime 或 jsonfilter，本轮跳过"); return 1; }
-        let lines: Vec<String>;
-        match fs::read_to_string(&self.conf) {
-            Ok(s) if !s.is_empty() => lines = s.trim_end_matches('\n').split('\n').map(|x| x.to_string()).collect(),
-            _ => lines = DEFAULTS.iter().map(|x| x.to_string()).collect(),
-        }
+        let lines: Vec<String> = match fs::read_to_string(&self.conf) {
+            Ok(s) if !s.is_empty() => s.trim_end_matches('\n').split('\n').map(|x| x.to_string()).collect(),
+            _ => DEFAULTS.iter().map(|x| x.to_string()).collect(),
+        };
         for line in lines {
             let f: Vec<&str> = line.split_whitespace().collect();
             if f.is_empty() || f[0].starts_with('#') { continue; }

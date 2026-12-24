@@ -31,7 +31,7 @@ pub fn cache_get(path: &str, key: &str, ttl: i64) -> Option<String> {
 pub fn cache_age(path: &str) -> Option<i64> {
     let data = fs::read_to_string(path).ok()?;
     let line = data.split('\n').next().unwrap_or("");
-    let first = line.splitn(2, '|').next().unwrap_or("");
+    let first = line.split('|').next().unwrap_or("");
     if !all_digits(first) { return None; }
     let tsn: i64 = first.parse().ok()?;
     Some(now_unix() - tsn)
@@ -95,7 +95,7 @@ pub fn classify(code: &str) -> String {
     }
 }
 pub fn net_cache_path() -> String {
-    if let Ok(v) = env::var("NET_STATE_CACHE") { if !v.is_empty() { return v; } }
+    if let Ok(v) = env::var("NET_STATE_CACHE") && !v.is_empty() { return v; }
     cache_path()
 }
 pub fn guard_path() -> String { env_or("NET_STATE_GUARD", "/tmp/guardian-guard.state") }
@@ -118,9 +118,8 @@ pub fn state(ttl_override: i64) -> ResultState {
     let ttl = if ttl_override >= 0 { ttl_override } else { num(&env_or("NET_STATE_TTL", "40"), 40) };
     let mut code = String::new();
     let mut source = String::new();
-    if !key.is_empty() {
-        if let Some(c) = cache_get(&cache, &key, ttl) { code = c; source = "cache".into(); }
-    }
+    if !key.is_empty()
+        && let Some(c) = cache_get(&cache, &key, ttl) { code = c; source = "cache".into(); }
     if code.is_empty() {
         if us.is_empty() || us.join(" ").trim().is_empty() {
             res.state = "unknown".into(); res.source = "nourl".into(); return res;

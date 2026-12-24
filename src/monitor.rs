@@ -89,24 +89,22 @@ pub fn health_json() -> String {
     let code = pick_net(&ns_raw, "code");
     let age = pick_net(&ns_raw, "age");
     let mut gate = String::new(); let mut gate_reason = String::new();
-    if let Some(data) = read_opt(&env_or("GATE_STATE", "/tmp/guardian-gate.state")) {
-        if !data.is_empty() {
+    if let Some(data) = read_opt(&env_or("GATE_STATE", "/tmp/guardian-gate.state"))
+        && !data.is_empty() {
             let lines: Vec<&str> = data.split('\n').collect();
             for line in &lines { if let Some(g) = first_gate_match(line) { gate = g; break; } }
             if lines.len() > 1 { gate_reason = lines[1].trim_end_matches('\r').to_string(); }
         }
-    }
     let mut guard = String::new();
-    if let Some(data) = read_opt(&env_or("GUARD_STATE", "/tmp/guardian-guard.state")) {
-        if !data.is_empty() { guard = data.replace(['\r', '\n'], ""); }
-    }
+    if let Some(data) = read_opt(&env_or("GUARD_STATE", "/tmp/guardian-guard.state"))
+        && !data.is_empty() { guard = data.replace(['\r', '\n'], ""); }
     let mut fails: i64 = 0; let mut fage = String::new();
-    if let Some(data) = read_opt(&env_or("FAIL_FILE", "/tmp/campus-drcom.fail")) {
-        if !data.is_empty() {
+    if let Some(data) = read_opt(&env_or("FAIL_FILE", "/tmp/campus-drcom.fail"))
+        && !data.is_empty() {
             let mut fs_s = String::new(); let mut fts = String::new();
             for line in data.split('\n') {
-                if let Some(m) = first_fails_match(line) { if fs_s.is_empty() { fs_s = m; } }
-                if let Some(m) = find_ts(line) { if fts.is_empty() { fts = m; } }
+                if let Some(m) = first_fails_match(line) && fs_s.is_empty() { fs_s = m; }
+                if let Some(m) = find_ts(line) && fts.is_empty() { fts = m; }
             }
             fails = num(&fs_s, 0);
             if !fts.is_empty() {
@@ -114,7 +112,6 @@ pub fn health_json() -> String {
                 if fts_n > 0 { fage = (now_unix() - fts_n).to_string(); }
             }
         }
-    }
     let cred = cred_problem();
     let mut level = "ok".to_string(); let mut title = String::new(); let mut detail = String::new();
     if gate == "error" {
@@ -163,16 +160,15 @@ pub fn health_json() -> String {
         level = "warn".into(); title = "校园出口连续探测失败（已标记降级）".into();
         detail = "出口看门狗连续 3 次探测失败才打这个标记。认证许可单独判定，默认路由不变。".into();
     }
-    let since: i64;
-    if level == "ok" {
+    let since: i64 = if level == "ok" {
         let _ = fs::write(env_or("SINCE_FILE", "/tmp/monitor.bad_since"), "0\n");
-        since = 0;
+        0
     } else {
         let raw = read_opt(&env_or("SINCE_FILE", "/tmp/monitor.bad_since")).unwrap_or_default();
         let mut v = num(raw.trim(), 0);
         if v == 0 { v = now_unix(); let _ = fs::write(env_or("SINCE_FILE", "/tmp/monitor.bad_since"), format!("{}\n", v)); }
-        since = v;
-    }
+        v
+    };
     format!("{{\"level\":\"{}\",\"title\":\"{}\",\"detail\":\"{}\",\"net\":\"{}\",\"code\":\"{}\",\"gate\":\"{}\",\"gate_reason\":\"{}\",\"guard\":\"{}\",\"cred\":\"{}\",\"since\":{}}}",
         level, jesc(&title), jesc(&detail), net_state, code, gate, jesc(&gate_reason), guard, jesc(&cred), since)
 }
@@ -182,7 +178,7 @@ pub fn cgi_monitor() -> i32 {
     let p = env_or("MONITOR_OUT", "/tmp/monitor.json");
     match fs::read_to_string(&p) {
         Ok(s) if !s.is_empty() => print!("{}", s),
-        _ => print!("{{\"err\":\"collector not running\"}}\n"),
+        _ => println!("{{\"err\":\"collector not running\"}}"),
     }
     0
 }
@@ -202,23 +198,20 @@ pub fn jump() -> i32 {
     let mon = env_or("MONITOR_OUT", "/tmp/monitor.json");
     let mut ok = false;
     if !exists("/tmp/monitor-stopped") && non_empty_file("/www/monitor/index.html")
-        && is_executable("/www/cgi-bin/monitor") && non_empty_file(&mon) {
-        if let Some(nowf) = uptime_float() {
-            if let Ok(data) = fs::read_to_string(&mon) {
+        && is_executable("/www/cgi-bin/monitor") && non_empty_file(&mon)
+        && let Some(nowf) = uptime_float()
+            && let Ok(data) = fs::read_to_string(&mon) {
                 let line = data.split('\n').next().unwrap_or("");
-                if line.starts_with('{') {
-                    if let Some(pos) = line.find("\"up\":") {
+                if line.starts_with('{')
+                    && let Some(pos) = line.find("\"up\":") {
                         let rest = &line[pos + 5..];
                         let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
                         if let Ok(up) = digits.parse::<f64>() {
                             let age = nowf as i64 - up as i64;
-                            ok = age >= -1 && age <= 10;
+                            ok = (-1..=10).contains(&age);
                         }
                     }
-                }
             }
-        }
-    }
     if !ok {
         print!("Status: 503 Service Unavailable\r\nCache-Control: no-store\r\n\r\n");
         return 0;
@@ -281,13 +274,13 @@ impl Collector {
         data.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(",")
     }
     fn step(&mut self) -> String {
-        if self.cnt % 10 == 0 { self.refresh_slow(); }
+        if self.cnt.is_multiple_of(10) { self.refresh_slow(); }
         let nowf = uptime_float().unwrap_or_else(|| read_trim("/proc/uptime").ok().and_then(|s| s.split_whitespace().next().and_then(|x| x.parse().ok())).unwrap_or(0.0));
         let mut total = 0.0; let mut idle = 0.0;
         if let Ok(data) = read_trim("/proc/stat") {
             let f: Vec<&str> = data.split_whitespace().collect();
             if f.len() >= 9 && f[0] == "cpu" {
-                for i in 1..=8 { total += f[i].parse::<f64>().unwrap_or(0.0); }
+                for value in f.iter().skip(1).take(8) { total += value.parse::<f64>().unwrap_or(0.0); }
                 idle = f[4].parse::<f64>().unwrap_or(0.0) + f[5].parse::<f64>().unwrap_or(0.0);
             }
         }

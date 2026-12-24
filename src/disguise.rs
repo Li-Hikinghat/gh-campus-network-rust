@@ -41,9 +41,8 @@ pub fn listen_on_port(port: i32) -> bool {
             if i == 0 || line.trim().is_empty() { continue; }
             let f: Vec<&str> = line.split_whitespace().collect();
             if f.len() < 4 { continue; }
-            if let Some(idx) = f[1].rfind(':') {
-                if f[1][idx+1..].eq_ignore_ascii_case(&hex_port) && f[3] == "0A" { return true; }
-            }
+            if let Some(idx) = f[1].rfind(':')
+                && f[1][idx+1..].eq_ignore_ascii_case(&hex_port) && f[3] == "0A" { return true; }
         }
     }
     let (out, ok) = run_stdout("netstat", &["-lnt"]);
@@ -127,23 +126,21 @@ impl Disguise {
         let _ = langate::iptables(&["-t", "mangle", "-F", "UA3F_OUTPUT"]);
         let (pre, _) = langate::iptables(&["-t", "mangle", "-S", "PREROUTING"]);
         for line in pre.lines() {
-            if let Some(rest) = line.strip_prefix("-A PREROUTING ") {
-                if rest.ends_with("-j UA3F") {
+            if let Some(rest) = line.strip_prefix("-A PREROUTING ")
+                && rest.ends_with("-j UA3F") {
                     let mut args: Vec<&str> = vec!["-t", "mangle", "-D", "PREROUTING"];
                     args.extend(rest.split_whitespace());
                     if args.len() > 4 { let _ = langate::iptables(&args); }
                 }
-            }
         }
         let (out, _) = langate::iptables(&["-t", "mangle", "-S", "OUTPUT"]);
         for line in out.lines() {
-            if let Some(rest) = line.strip_prefix("-A OUTPUT ") {
-                if rest.ends_with("-j UA3F_OUTPUT") {
+            if let Some(rest) = line.strip_prefix("-A OUTPUT ")
+                && rest.ends_with("-j UA3F_OUTPUT") {
                     let mut args: Vec<&str> = vec!["-t", "mangle", "-D", "OUTPUT"];
                     args.extend(rest.split_whitespace());
                     if args.len() > 4 { let _ = langate::iptables(&args); }
                 }
-            }
         }
         for line in data.lines() {
             if let Some(name) = line.strip_prefix("-N ") {
@@ -205,13 +202,12 @@ impl Disguise {
                 }
             }
         } else { why = self.why(); }
-        if ok && self.lg.authorized() {
-            if run_stdout("ipset", &["add", langate::READY_SET, &self.lg.net, "timeout", "25", "-exist"]).1 && self.gate_is_open() {
+        if ok && self.lg.authorized()
+            && run_stdout("ipset", &["add", langate::READY_SET, &self.lg.net, "timeout", "25", "-exist"]).1 && self.gate_is_open() {
                 self.report_state("open", &why);
                 if !non_empty_file(&self.cfg.snap) { self.snapshot_take(); }
                 return 1;
             }
-        }
         let _ = run_stdout("ipset", &["flush", langate::READY_SET]);
         if ok { why = "认证或本机处理许可未生效".into(); }
         self.report_state("closed", &why);

@@ -37,10 +37,7 @@ fn allowed(label: &str, value: &str, allow: &[String]) -> bool {
         if v.contains(".x.") || v.contains(".y.") || v.ends_with(".0.0") { return true; }
         for p in ["10.0.0.", "10.1.1.", "192.0.2.", "198.51.100."] { if v.starts_with(p) { return true; } }
     }
-    if label == "MAC 地址" {
-        if lv.starts_with("aa:bb:cc") || lv.starts_with("00:00:00") || lv.starts_with("ff:ff:ff") { return true; }
-    }
-    false
+    label == "MAC 地址" && (lv.starts_with("aa:bb:cc") || lv.starts_with("00:00:00") || lv.starts_with("ff:ff:ff"))
 }
 fn is_word_col(b: u8) -> bool { b == b':' || b == b'_' || b.is_ascii_alphanumeric() }
 
@@ -85,9 +82,13 @@ fn matching_prefixes(v: &str) -> Vec<(usize, usize)> {
             let st = i;
             while i < n && (b[i].is_ascii_digit() || b[i] == b'X' || b[i] == b'x') { i += 1; }
             let s = &v[st..i];
-            if s.len() == 18 && s[..17].bytes().all(|c| c.is_ascii_digit()) && (s.as_bytes()[17].is_ascii_digit() || s.as_bytes()[17] == b'X' || s.as_bytes()[17] == b'x') {
-                res.push((st, i));
-            } else if s.len() == 11 && (b'3'..=b'9').contains(&s.as_bytes()[1]) && s.bytes().all(|c| c.is_ascii_digit()) {
+            let is_id_card = s.len() == 18
+                && s[..17].bytes().all(|c| c.is_ascii_digit())
+                && (s.as_bytes()[17].is_ascii_digit() || s.as_bytes()[17] == b'X' || s.as_bytes()[17] == b'x');
+            let is_phone = s.len() == 11
+                && (b'3'..=b'9').contains(&s.as_bytes()[1])
+                && s.bytes().all(|c| c.is_ascii_digit());
+            if is_id_card || is_phone {
                 res.push((st, i));
             }
             continue;
@@ -129,7 +130,7 @@ fn matching_prefixes(v: &str) -> Vec<(usize, usize)> {
             let s = &v[st..i];
             if let Some(at) = s.find('@') {
                 let domain = &s[at+1..];
-                if at > 0 && domain.contains('.') && domain.split('.').last().map(|t| t.len() >= 2 && t.bytes().all(|c| c.is_ascii_alphabetic())).unwrap_or(false) {
+                if at > 0 && domain.contains('.') && domain.split('.').next_back().map(|t| t.len() >= 2 && t.bytes().all(|c| c.is_ascii_alphabetic())).unwrap_or(false) {
                     res.push((st, i));
                 }
             }
