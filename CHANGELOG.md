@@ -1,6 +1,6 @@
 # 历史变更记录
 
-> **Rust 版说明**：本仓库是 `gh-campus-network` 的 Rust 版。全部功能用 Rust（std-only）重写为单二进制 `campusnet`，源码位于 `src/`，通过 `Cargo.toml` 与 `scripts/build-router.sh` 构建。以下为从 sh 版沿用的历史变更记录，保留原文和当时的章节编号；Rust 版自身的变更以 GitHub Releases 与提交记录为准（当前为 v0.1 Pre-release）。
+> **Rust 版说明**：本仓库是 `gh-campus-network` 的 Rust 版。全部功能用 Rust（std-only）重写为单二进制 `campusnet`，源码位于 `src/`，通过 `Cargo.toml` 与 `scripts/build-router.sh` 构建。以下为从 sh 版沿用的历史变更记录，保留原文和当时的章节编号；Rust 版自身的变更以 GitHub Releases 与提交记录为准（当前正式版本为 v1.0）。
 
 [返回项目首页](README.md) · [目录树](TREE.md)
 
@@ -8,12 +8,16 @@
 
 ## Rust 版变更
 
-### 0.2.1 - 2026-12-24
+### 1.0.0 - 2026-12-24
 
+- Rust 版首个正式版本，结束预发布。
 - edge-dns 可达性探测按超时记录分流：评分表里有超时记录（timeouts > 0）的地址跳过 HEAD，只做 GET 前 1 KB；新地址与无超时记录的地址维持「先 HEAD、失败再 GET」流程。探针只看 curl 返回码，rc=0 即算通，不看 HTTP 状态码，任何 HTTP 响应都算可达。
 - 扫池探测按池大小（含当前钉住地址）分档并发：小池（≤11）最多 3 路并发，当前钉住地址串行首探，首个候选串行试、剩余候选分批并发；大池（>11）每批并发数在 4–6 之间由 `/dev/urandom` 真随机取（读不到熵保底 4），剩余候选不足一批时不补位。并发只作用于可达性探测，测速（measure）始终串行。
 - 冷却在派发一批前由父线程按 IP 顺序累计并统一串行 sleep，worker 内不再等待；并发批只做每候选首探，回收结果后由父线程按池顺序串行二次确认，两次都通才算可达。评分表由父进程统一读写，探测线程不直接写文件，curl 子进程同步回收，不残留临时文件。
 - 失败回落、扫池、DoH 补池与解绑退避等既有语义不变。
+- 清零全部 83 条 Clippy 告警：合并嵌套 `if` / `if let`、改用 `sort_by_key` / `matches!` / `RangeInclusive::contains` / 迭代器写法，`status_line` 参数改为结构体等；`AGENTS.md` 第 6 节新增编译纪律，编译报错与 Clippy 告警同样视为报错，`cargo build --release --locked`、`cargo test --locked`、`cargo clippy --locked --all-targets -- -D warnings` 必须全部通过。
+- 新增 `checks` 代码检查工作流与 `CODEOWNERS`，文档按 Rust 版实际重写。
+- 版本号升至 `1.0.0`，作为正式版本发布。
 
 - 2026-10-21 首版：认证打通、UA3F 修复、双出口看门狗、WiFi 5G 修复、反检测三件套与抓包验证。
 - 2026-10-21 新增「买路由器前必须确认的能力清单」与 §5.1 已知漏洞（9 项，附自查命令）。
