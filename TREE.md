@@ -19,7 +19,7 @@ campus-network-rust/
 │   ├── CODEOWNERS                 # 隐私门禁相关文件（.github、tools/privacy-*、src/privacy.rs）的所有者
 │   └── workflows/
 │       ├── privacy.yml            # 提交和合并请求的隐私检查（campusnet privacy-audit + 历史扫描）
-│       └── checks.yml             # 代码正确性检查（cargo build / test 阻塞；fmt / clippy 仅提示）
+│       └── checks.yml             # Rust 检查（最新稳定版；cargo build / test / clippy 阻塞，fmt 仅提示）
 ├── src/                           # 全部 Rust 源码；campusnet <子命令> 入口在 main.rs
 │   ├── main.rs                    # 入口与子命令分发（也按 argv[0] 兼容旧脚本名）
 │   ├── util.rs                    # 公共函数：命令执行、UCI、IP/路由、心跳、真随机区间（拒绝采样）
