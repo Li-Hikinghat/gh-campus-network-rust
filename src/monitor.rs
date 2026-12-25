@@ -222,7 +222,7 @@ pub fn jump() -> i32 {
 
 struct Collector { out: String, tmp: String, lan_if: String, wan_if: String, share: String, dev: String,
     phys_if: String, r24_if: String, r5_if: String, pin: String, nap: u64,
-    cnt: u64, disk: String, sharej: String, emmc: String, health: String,
+    cnt: u64, disk: String, sharej: String, emmc: String, health: String, has_disk: bool,
     p_total: f64, p_idle: f64, p_now: f64, p_wr: f64, p_wt: f64, p_lr: f64, p_lt: f64,
     p_dr: f64, p_dw: f64, p_pr: f64, p_pt: f64, p24r: f64, p24t: f64, p5r: f64, p5t: f64,
     s_rx: f64, s_tx: f64 }
@@ -236,7 +236,7 @@ impl Collector {
             nap: 1, cnt: 0,
             disk: "{\"root\":{\"used\":0,\"total\":1,\"pct\":0},\"tmp\":{\"used\":0,\"total\":1,\"pct\":0}}".into(),
             sharej: "{\"used\":0,\"total\":1,\"avail\":0,\"pct\":0}".into(),
-            emmc: "{\"life\":\"-\",\"eol\":\"-\"}".into(), health: health_json(),
+            emmc: "{\"life\":\"-\",\"eol\":\"-\"}".into(), health: health_json(), has_disk: false,
             p_total: 0.0, p_idle: 0.0, p_now: 0.0, p_wr: 0.0, p_wt: 0.0, p_lr: 0.0, p_lt: 0.0,
             p_dr: 0.0, p_dw: 0.0, p_pr: 0.0, p_pt: 0.0, p24r: 0.0, p24t: 0.0, p5r: 0.0, p5t: 0.0,
             s_rx: 0.0, s_tx: 0.0 }
@@ -250,6 +250,16 @@ impl Collector {
         if f.len() < 4 { return None; }
         Some((f[2].parse().ok()?, f[1].parse().ok()?, f[3].parse().ok()?))
     }
+    // 只认挂在非根文件系统上的路径：目录留在根文件系统里时 df 也能跑通，会给根分区的数字。
+    fn df_mounted_usage(path: &str) -> Option<(f64, f64, f64)> {
+        let (out, ok) = run_stdout("df", &["-k", path]);
+        if !ok { return None; }
+        let lines: Vec<&str> = out.lines().collect();
+        if lines.len() < 2 { return None; }
+        let fields: Vec<&str> = lines[1].split_whitespace().collect();
+        if fields.len() < 6 || fields[5] == "/" { return None; }
+        Some((fields[2].parse().ok()?, fields[1].parse().ok()?, fields[3].parse().ok()?))
+    }
     fn refresh_slow(&mut self) {
         let (dev, _) = default_route();
         if !dev.is_empty() { self.wan_if = dev; }
@@ -257,9 +267,14 @@ impl Collector {
         let (ru, rt) = Self::df_used_total("/").map(|(u,t,_)| (u,t)).unwrap_or((0.0,1.0));
         let (tu, tt) = Self::df_used_total("/tmp").map(|(u,t,_)| (u,t)).unwrap_or((0.0,1.0));
         self.disk = format!("{{\"root\":{{\"used\":{:.0},\"total\":{:.0},\"pct\":{:.1}}},\"tmp\":{{\"used\":{:.0},\"total\":{:.0},\"pct\":{:.1}}}}}", ru, rt, pct(ru,rt), tu, tt, pct(tu,tt));
-        if let Some((su, st, sa)) = Self::df_used_total(&self.share) {
+        let share_usage = Self::df_mounted_usage(&self.share);
+        if let Some((su, st, sa)) = share_usage {
             self.sharej = format!("{{\"used\":{:.0},\"total\":{:.0},\"avail\":{:.0},\"pct\":{:.1}}}", su, st, sa, pct(su, st));
+        } else {
+            self.sharej = "{\"used\":0,\"total\":1,\"avail\":0,\"pct\":0}".into();
         }
+        // 外置盘：块设备存在，或 SHARE_DIR 挂在非根文件系统上；两者都没有就不显示硬盘卡。
+        self.has_disk = exists(&format!("/sys/block/{}", self.dev)) || share_usage.is_some();
         let base = format!("/sys/block/{}/device", self.dev);
         if let Ok(life) = read_trim(&format!("{}/life_time", base)) {
             let eol = read_trim(&format!("{}/pre_eol_info", base)).unwrap_or_default();
@@ -335,10 +350,10 @@ impl Collector {
         let used = mt - ma;
         self.s_rx = (self.s_rx + rx * dt).trunc(); self.s_tx = (self.s_tx + tx * dt).trunc();
         let plist = self.pin_list();
-        let out = format!("{{\"t\":{},\"up\":{:.0},\"cpu\":{{\"usage\":{:.1},\"temp\":{:.1},\"load\":[{},{},{}]}},\"mem\":{{\"total\":{:.0},\"avail\":{:.0},\"used\":{:.0},\"pct\":{:.1}}},\"disk\":{},\"share\":{},\"net\":{{\"wan\":{{\"rx\":{:.0},\"tx\":{:.0},\"rx_total\":{:.0},\"tx_total\":{:.0}}},\"lan\":{{\"rx\":{:.0},\"tx\":{:.0},\"rx_total\":{:.0},\"tx_total\":{:.0}}},\"s_rx\":{:.0},\"s_tx\":{:.0}}},\"phys\":{{\"rx\":{:.0},\"tx\":{:.0}}},\"wifi\":{{\"r24\":{{\"rx\":{:.0},\"tx\":{:.0}}},\"r5\":{{\"rx\":{:.0},\"tx\":{:.0}}}}},\"conn\":{{\"n\":{:.0},\"max\":{:.0}}},\"dio\":{{\"r\":{:.0},\"w\":{:.0},\"r_total\":{:.0},\"w_total\":{:.0}}},\"emmc\":{},\"pin\":[{}],\"health\":{}}}",
+        let out = format!("{{\"t\":{},\"up\":{:.0},\"cpu\":{{\"usage\":{:.1},\"temp\":{:.1},\"load\":[{},{},{}]}},\"mem\":{{\"total\":{:.0},\"avail\":{:.0},\"used\":{:.0},\"pct\":{:.1}}},\"disk\":{},\"share\":{},\"net\":{{\"wan\":{{\"rx\":{:.0},\"tx\":{:.0},\"rx_total\":{:.0},\"tx_total\":{:.0}}},\"lan\":{{\"rx\":{:.0},\"tx\":{:.0},\"rx_total\":{:.0},\"tx_total\":{:.0}}},\"s_rx\":{:.0},\"s_tx\":{:.0}}},\"phys\":{{\"rx\":{:.0},\"tx\":{:.0}}},\"wifi\":{{\"r24\":{{\"rx\":{:.0},\"tx\":{:.0}}},\"r5\":{{\"rx\":{:.0},\"tx\":{:.0}}}}},\"conn\":{{\"n\":{:.0},\"max\":{:.0}}},\"dio\":{{\"r\":{:.0},\"w\":{:.0},\"r_total\":{:.0},\"w_total\":{:.0}}},\"has_disk\":{},\"emmc\":{},\"pin\":[{}],\"health\":{}}}",
             now_unix(), nowf, usage, temp, lav[0], lav[1], lav[2], mt, ma, used, if mt > 0.0 { 100.0 * used / mt } else { 0.0 },
             self.disk, self.sharej, rx, tx, wr, wt, lrx, ltx, lr, lt, self.s_rx, self.s_tx, prx, ptx, arx, atx, brx, btx,
-            conn, cmax, dir, diw, drd, dwr, self.emmc, plist, self.health);
+            conn, cmax, dir, diw, drd, dwr, self.has_disk, self.emmc, plist, self.health);
         let _ = write_atomic(&self.out, &format!("{}\n", out), 0o644);
         // 同步一份到 /tmp/monitor.json.tmp 的兼容路径已由 rename 处理
         let _ = &self.tmp;
