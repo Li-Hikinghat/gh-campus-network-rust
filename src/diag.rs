@@ -6,7 +6,7 @@ use crate::util::*;
 use crate::netstate;
 
 
-pub fn sample() -> String {
+pub(crate) fn sample() -> String {
     let now = now_unix();
     let _ = write_file("/tmp/diag-log.hb", &format!("{}\n", now));
     let mut dev = uci_l3_device("campus");
@@ -63,16 +63,24 @@ pub fn sample() -> String {
     let msg = format!("wmac={} gwmac={} dev={} ip={} def={} gw={} arp={} p_def={} pcage={} dns={} ua3f={} ct={} st={} ppe={}",
         wmac, gwmac, dev, or(&ip4, "none"), or(&defdev, "none"), or(&defgw, "none"), arp, or(&p_def, "xxx"),
         pcage, dns, ua3f, conns, st, ppe);
-    log_syslog("diag", &msg);
+    log_msg("diag", "debug", "diag.sample", &msg);
     msg
 }
 
-pub fn loop_run() -> i32 {
+pub(crate) fn loop_run() -> i32 {
     loop {
         let _ = sample();
         let interval = num(&env::var("DIAG_INTERVAL").unwrap_or_default(), 30);
         let jitter = num(&env::var("DIAG_JITTER").unwrap_or_default(), 10);
-        let gap = rand_range((interval - jitter).max(0), interval + jitter).unwrap_or(interval);
+        let gap = match rand_range((interval - jitter).max(0), interval + jitter) {
+            Some(v) => v,
+            None => {
+                if log_gate("/tmp/diag-log.rnd-gate", "fallback", 3600) {
+                    log_msg("diag", "warn", "diag.random_fallback", "熵源不可用，退化为固定采样节拍");
+                }
+                interval
+            }
+        };
         thread::sleep(Duration::from_secs(gap.max(0) as u64));
     }
 }

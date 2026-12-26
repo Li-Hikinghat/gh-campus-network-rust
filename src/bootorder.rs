@@ -64,7 +64,7 @@ fn has_rc_link(name: &str) -> bool {
     }
     false
 }
-pub fn run(dry: bool) -> i32 {
+pub(crate) fn run(dry: bool) -> i32 {
     println!("== 开机顺序 ==");
     let mut rc = 0;
     for (name, n) in STEPS { if set_start(name, n, dry) != 0 { rc = 1; } }

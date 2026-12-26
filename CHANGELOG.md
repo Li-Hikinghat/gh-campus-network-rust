@@ -1,6 +1,6 @@
 # 历史变更记录
 
-> **Rust 版说明**：本仓库是 `gh-campus-network` 的 Rust 版。全部功能用 Rust（std-only）重写为单二进制 `campusnet`，源码位于 `src/`，通过 `Cargo.toml` 与 `scripts/build-router.sh` 构建。以下为从 sh 版沿用的历史变更记录，保留原文和当时的章节编号；Rust 版自身的变更以 GitHub Releases 与提交记录为准（当前正式版本为 v1.0）。
+> **Rust 版说明**：本仓库是 `gh-campus-network` 的 Rust 版。全部功能用 Rust（std-only）重写为单二进制 `campusnet`，源码位于 `src/`，通过 `Cargo.toml` 与 `scripts/build-router.sh` 构建。以下为从 sh 版沿用的历史变更记录，保留原文和当时的章节编号；Rust 版自身的变更以 GitHub Releases 与提交记录为准（当前版本为 v1.0.1）。
 
 [返回项目首页](README.md) · [目录树](TREE.md)
 
@@ -8,10 +8,16 @@
 
 ## Rust 版变更
 
-### 1.0.1 - 2026-12-25
+### 1.0.1 - 2026-12-26
 
 - 面板：采集器在 JSON 里新增 `has_disk`——块设备（`DEV`，默认 `mmcblk0`）不存在，且 `SHARE_DIR` 没有挂在非根文件系统上（`df` 挂载点为 `/` 或取不到都算没有）时为 `false`，容量字段同时复位为占位值。页面据此整块隐藏「硬盘 eMMC（外置盘）」卡，并把「累计流量」里的「硬盘累计读」「硬盘累计写」两行一并隐藏，不再出现 `0B / 1.0KB` 这类占位数字；旧采集器没有该字段时页面仍照常显示。SKILL 面板章节同步。
-- 版本号升至 `1.0.1`。
+- 状态契约：`edge-dns.status` 的 `st` 恢复为面板词表 `pinned`/`failing`/`unpinned`/`silent`/`offline`，`c` 改为本轮实探地址数，`v` 改为近 1 小时换址次数；`iv` 固定输出 `EDNS_IV_INIT`，`ch`/`cv` 标注为兼容保留字段并补 golden 单测。
+- 监控：`monitor-daemon` 慢刷新把 `net-state` 结果原子写入 `/tmp/monitor.ns.json`，`monitor-health` 不再恒报 `unknown`；看门狗暂停原因写入 `/tmp/guardian-guard.blocked`，健康结论升级为告警并注明原因。
+- 日志：公共层统一 `log_msg(tag, level, event, msg)`，syslog 带 `-p user.<level>` 与 `event=`/`ts=`；删除 `campus-drcom` 的 logger+stdout 双写，procd `stdout` 统一为 0；高频事件用 `log_gate` 限频、状态变化必记；`edge-dns` 文件日志按 256 KB 滚动为 `.1`（最多两份）。
+- 隐私：安装输出、日志、认证留档与黑匣子只隐藏账户名与密码（含 `user=`/`userid=` 等及引号形式）和 `JSESSIONID`，VLAN、`acip`、`acname`、校园内网 IP、`gwmac` 等拓扑字段允许回显和记录；`privacy-audit` 默认打码并读取 `PRIVACY_ROOT`；`privacy-check` 默认只输出 `文件:行 [黑名单]`，支持 `PRIVACY_REQUIRE_TERMS=1` fail-closed，历史扫描只报计数；CI 增加不回显自检。
+- CLI：新增全局 `--version`/`-V` 与帮助，子命令 `-h/--help` 输出到 stdout 并退出 0，参数错误统一退出 64；`net-state -w/-t` 缺值或非法报错；`install` 新增 `--dry-run`（不写任何文件）与结构化摘要 `/tmp/campusnet-install-summary`，账号统一 `mask_id` 打码；`edge-dns` 新增 `--check-config`（带行号校验 conf 与参数范围）与 `--version`。
+- 配置与文档：`scripts/edge-dns.env.example` 重写为与 `EDNS_KEYS` 完全一致的 31 项（Rust 版不自动加载，须写入 crontab 行）；`edge-dns.conf.example` 明确要求显式 IPv4 候选；`guardian-box.conf`/`guardian-check.conf` 非法数值记告警并保留默认；路径统一支持环境变量覆盖；模块内 `pub` 收敛为 `pub(crate)`；新增 `reference/logging.md`、`reference/interfaces.md`，更新 `reference/edge-dns.md`、README、SKILL、TREE；`checks` 工作流增加 env 示例集合与 CLI 自检。
+- 版本号升至 `1.0.1`（预发布）。
 
 ### 1.0.0 - 2026-12-24
 

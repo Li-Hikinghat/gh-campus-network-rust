@@ -5,19 +5,19 @@ use std::thread;
 use std::time::Duration;
 use crate::util::*;
 
-pub const DEFAULT_URL: &str = "http://connect.rom.miui.com/generate_204";
+pub(crate) const DEFAULT_URL: &str = "http://connect.rom.miui.com/generate_204";
 
-pub fn cache_path() -> String {
+pub(crate) fn cache_path() -> String {
     env_or("WAN_PROBE_CACHE", "/tmp/wan-probe.cache")
 }
-pub fn urls() -> Vec<String> {
+pub(crate) fn urls() -> Vec<String> {
     let mut p = uci_get("wan-probe.main.check_url").unwrap_or_default();
     let f = uci_get("wan-probe.main.check_url_fallback").unwrap_or_default();
     if p.is_empty() { p = DEFAULT_URL.to_string(); }
     if f.is_empty() { vec![p] } else { vec![p, f] }
 }
 fn all_digits(s: &str) -> bool { !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) }
-pub fn cache_get(path: &str, key: &str, ttl: i64) -> Option<String> {
+pub(crate) fn cache_get(path: &str, key: &str, ttl: i64) -> Option<String> {
     let data = fs::read_to_string(path).ok()?;
     let line = data.split('\n').next().unwrap_or("");
     let parts: Vec<&str> = line.splitn(3, '|').collect();
@@ -28,7 +28,7 @@ pub fn cache_get(path: &str, key: &str, ttl: i64) -> Option<String> {
     if now_unix() - tsn > ttl { return None; }
     Some(code.to_string())
 }
-pub fn cache_age(path: &str) -> Option<i64> {
+pub(crate) fn cache_age(path: &str) -> Option<i64> {
     let data = fs::read_to_string(path).ok()?;
     let line = data.split('\n').next().unwrap_or("");
     let first = line.split('|').next().unwrap_or("");
@@ -55,7 +55,7 @@ fn finish_run(path: &str, first: &str, last: &str) -> String {
     let _ = write_atomic(path, &data, 0o600);
     last.to_string()
 }
-pub fn run_fallback(path: &str, urls: &[String], timeout: i64, bind_dev: &str) -> Option<String> {
+pub(crate) fn run_fallback(path: &str, urls: &[String], timeout: i64, bind_dev: &str) -> Option<String> {
     let joined = urls.join(" ");
     let f: Vec<&str> = joined.split_whitespace().collect();
     if f.is_empty() { return None; }
@@ -71,7 +71,7 @@ pub fn run_fallback(path: &str, urls: &[String], timeout: i64, bind_dev: &str) -
     }
     Some(finish_run(path, first, &last))
 }
-pub fn shared(path: &str, urls: &[String], timeout: i64, ttl: i64) -> String {
+pub(crate) fn shared(path: &str, urls: &[String], timeout: i64, ttl: i64) -> String {
     let joined = urls.join(" ");
     let f: Vec<&str> = joined.split_whitespace().collect();
     if f.is_empty() { return String::new(); }
@@ -81,29 +81,29 @@ pub fn shared(path: &str, urls: &[String], timeout: i64, ttl: i64) -> String {
 }
 
 #[derive(Clone, Default)]
-pub struct ResultState { pub state: String, pub code: String, pub age: String, pub source: String }
+pub(crate) struct ResultState { pub state: String, pub code: String, pub age: String, pub source: String }
 impl ResultState {
-    pub fn json(&self) -> String {
+    pub(crate) fn json(&self) -> String {
         let st = if self.state.is_empty() { "unknown" } else { &self.state };
         format!("{{\"state\":\"{}\",\"code\":\"{}\",\"age\":\"{}\",\"source\":\"{}\"}}", st, self.code, self.age, self.source)
     }
 }
-pub fn classify(code: &str) -> String {
+pub(crate) fn classify(code: &str) -> String {
     match code {
         "204" => "online".into(), "302" | "200" => "captive".into(), "noroute" => "offline".into(),
         "" => "unknown".into(), _ => "offline".into(),
     }
 }
-pub fn net_cache_path() -> String {
+pub(crate) fn net_cache_path() -> String {
     if let Ok(v) = env::var("NET_STATE_CACHE") && !v.is_empty() { return v; }
     cache_path()
 }
-pub fn guard_path() -> String { env_or("NET_STATE_GUARD", "/tmp/guardian-guard.state") }
+pub(crate) fn guard_path() -> String { env_or("NET_STATE_GUARD", &env_or("GUARD_STATE", "/tmp/guardian-guard.state")) }
 fn guard_word() -> String {
     let p = guard_path();
     match fs::read_to_string(&p) { Ok(s) if !s.is_empty() => s.replace(['\r','\n'], ""), _ => String::new() }
 }
-pub fn state(ttl_override: i64) -> ResultState {
+pub(crate) fn state(ttl_override: i64) -> ResultState {
     let mut res = ResultState::default();
     let cache = net_cache_path();
     if look_path("ip") {
@@ -142,10 +142,10 @@ pub fn state(ttl_override: i64) -> ResultState {
     }
     res
 }
-pub fn exit_code(state: &str) -> i32 {
+pub(crate) fn exit_code(state: &str) -> i32 {
     match state { "online" => 0, "offline" => 1, "captive" => 2, "curfew" => 4, _ => 3 }
 }
-pub fn wait(want: &str, timeout_sec: i64, gap: i64) -> (ResultState, bool) {
+pub(crate) fn wait(want: &str, timeout_sec: i64, gap: i64) -> (ResultState, bool) {
     let to = if timeout_sec <= 0 { 60 } else { timeout_sec };
     let g = if gap <= 0 { 5 } else { gap };
     let deadline = now_unix() + to;

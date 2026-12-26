@@ -46,19 +46,31 @@ impl Cfg {
         }
         let legacy = ["ARCHIVE_BASE", "INTERVAL", "TAIL_LINES", "WARMUP", "SNAP_COOLDOWN", "MIN_DISK_KB", "QUOTA_PCT", "HEAL_FLAG"];
         if legacy.iter().any(|k| kv.get(*k).map(|v| !v.is_empty()).unwrap_or(false)) {
-            logf("配置里还有旧键名（wb-blackbox 时代），本次按旧值生效；请改成 BOX_* 或重跑安装脚本");
+            logf("warn", "box.config_legacy", "配置里还有旧键名（wb-blackbox 时代），本次按旧值生效；请改成 BOX_* 或重跑安装脚本");
         }
         let get = |key: &str, old: &str| -> Option<String> {
             kv.get(key).filter(|v| !v.is_empty()).cloned().or_else(|| kv.get(old).filter(|v| !v.is_empty()).cloned())
         };
-        if let Some(v) = get("BOX_ARCHIVE_BASE", "ARCHIVE_BASE") { c.archive_base = v; }
-        if let Some(v) = get("BOX_INTERVAL", "INTERVAL") { c.interval = v.parse::<u64>().unwrap_or(60); }
-        if let Some(v) = get("BOX_TAIL_LINES", "TAIL_LINES") { c.tail_lines = v.parse::<usize>().ok().unwrap_or(3000); }
-        if let Some(v) = get("BOX_WARMUP", "WARMUP") { c.warmup = v.parse::<i64>().unwrap_or(180); }
-        if let Some(v) = get("BOX_SNAP_COOLDOWN", "SNAP_COOLDOWN") { c.snap_cooldown = v.parse::<i64>().unwrap_or(600); }
-        if let Some(v) = get("BOX_MIN_DISK_KB", "MIN_DISK_KB") { c.min_disk_kb = v.parse::<i64>().unwrap_or(100 * 1024 * 1024); }
-        if let Some(v) = get("BOX_QUOTA_PCT", "QUOTA_PCT") { c.quota_pct = v.parse::<i64>().unwrap_or(2); }
-        if let Some(v) = get("BOX_HEAL_FLAG", "HEAL_FLAG") { c.heal_flag = v; }
+        let mut bad: Vec<String> = Vec::new();
+        {
+            let mut parse_num = |key: &str, raw: &str, def: i64| -> i64 {
+                match raw.trim().parse::<i64>() {
+                    Ok(v) if v >= 0 => v,
+                    _ => { bad.push(format!("{}=\"{}\"", key, raw)); def }
+                }
+            };
+            if let Some(v) = get("BOX_ARCHIVE_BASE", "ARCHIVE_BASE") { c.archive_base = v; }
+            if let Some(v) = get("BOX_INTERVAL", "INTERVAL") { c.interval = parse_num("BOX_INTERVAL", &v, 60) as u64; }
+            if let Some(v) = get("BOX_TAIL_LINES", "TAIL_LINES") { c.tail_lines = parse_num("BOX_TAIL_LINES", &v, 3000) as usize; }
+            if let Some(v) = get("BOX_WARMUP", "WARMUP") { c.warmup = parse_num("BOX_WARMUP", &v, 180); }
+            if let Some(v) = get("BOX_SNAP_COOLDOWN", "SNAP_COOLDOWN") { c.snap_cooldown = parse_num("BOX_SNAP_COOLDOWN", &v, 600); }
+            if let Some(v) = get("BOX_MIN_DISK_KB", "MIN_DISK_KB") { c.min_disk_kb = parse_num("BOX_MIN_DISK_KB", &v, 100 * 1024 * 1024); }
+            if let Some(v) = get("BOX_QUOTA_PCT", "QUOTA_PCT") { c.quota_pct = parse_num("BOX_QUOTA_PCT", &v, 2).clamp(1, 100); }
+            if let Some(v) = get("BOX_HEAL_FLAG", "HEAL_FLAG") { c.heal_flag = v; }
+        }
+        if !bad.is_empty() {
+            logf("warn", "box.config_invalid", &format!("配置项无效，已使用默认值: {}", bad.join(", ")));
+        }
         c
     }
 }
@@ -95,7 +107,7 @@ fn archive_target(cfg: &Cfg) -> String {
     }
     best.map(|(mp, total, avail, _)| format!("{} {} {}", mp, total, avail)).unwrap_or_default()
 }
-fn logf(msg: &str) { log_syslog("guardian-box", msg); }
+fn logf(level: &str, event: &str, msg: &str) { log_msg("guardian-box", level, event, msg); }
 fn run_combined(name: &str, args: &[&str]) -> String {
     let mut cmd = std::process::Command::new(name);
     cmd.args(args); cmd.stderr(std::process::Stdio::null());
@@ -163,7 +175,7 @@ fn enforce_quota(cfg: &Cfg, adir: &str, total_kb: i64, keep: &str) {
 }
 fn archive(cfg: &Cfg, reason: &str) -> i32 {
     let target = archive_target(cfg);
-    if target.is_empty() { logf("ARCHIVE SKIPPED: 没有可用的归档盘（本地那份在 /overlay/guardian-box/last，仍然可查）"); return 1; }
+    if target.is_empty() { logf("warn", "box.archive_skipped", "ARCHIVE SKIPPED: 没有可用的归档盘（本地那份在 /overlay/guardian-box/last，仍然可查）"); return 1; }
     let tf: Vec<&str> = target.split_whitespace().collect();
     if tf.len() < 2 { return 1; }
     let adir = format!("{}/{}", tf[0], ARCHIVE_DIR_NAME); let total_kb: i64 = tf[1].parse().unwrap_or(0);
@@ -171,11 +183,11 @@ fn archive(cfg: &Cfg, reason: &str) -> i32 {
     let ext = if look_path("xz") { "tar.xz" } else if look_path("zstd") { "tar.zst" } else { "tar.gz" };
     let ts = run_stdout("date", &["+%Y%m%d-%H%M%S"]).0.trim().to_string();
     let out = format!("{}/{}-{}-{}.{}", adir, ARCHIVE_DIR_NAME, ts, reason, ext);
-    if exists(&out) { logf("ARCHIVE FAILED (已有同名归档)"); return 1; }
-    if !scrub_dir(Path::new(LAST)) || !non_empty_file(&format!("{}/meta.txt", LAST)) { logf("ARCHIVE FAILED (快照脱敏/meta)"); return 1; }
+    if exists(&out) { logf("warn", "box.archive_failed", "ARCHIVE FAILED (已有同名归档)"); return 1; }
+    if !scrub_dir(Path::new(LAST)) || !non_empty_file(&format!("{}/meta.txt", LAST)) { logf("warn", "box.archive_failed", "ARCHIVE FAILED (快照脱敏/meta)"); return 1; }
     let tmp = format!("{}/.archive.{}", adir, std::process::id());
     let raw = format!("/tmp/guardian-box.{}.tar", std::process::id());
-    if !run_stdout("tar", &["-C", LAST, "-cf", &raw, "."]).1 { logf("ARCHIVE FAILED (tar)"); return 1; }
+    if !run_stdout("tar", &["-C", LAST, "-cf", &raw, "."]).1 { logf("warn", "box.archive_failed", "ARCHIVE FAILED (tar)"); return 1; }
     let digest = {
         let o = run_stdout("sha256sum", &[&raw]).0; o.split_whitespace().next().unwrap_or("").to_string()
     };
@@ -187,7 +199,7 @@ fn archive(cfg: &Cfg, reason: &str) -> i32 {
         let f = fs::File::create(&tmp).ok(); f.map(|f| { use std::process::{Command, Stdio}; Command::new("gzip").args(["-9", "-c", &raw]).stdout(Stdio::from(f)).stderr(Stdio::null()).status().map(|s| s.success()).unwrap_or(false) }).unwrap_or(false)
     };
     let _ = fs::remove_file(&raw);
-    if !ok || !non_empty_file(&tmp) { let _ = fs::remove_file(&tmp); logf("ARCHIVE FAILED (压缩)"); return 1; }
+    if !ok || !non_empty_file(&tmp) { let _ = fs::remove_file(&tmp); logf("warn", "box.archive_failed", "ARCHIVE FAILED (压缩)"); return 1; }
     // 校验解压后 sha256
     let dec = format!("{}.dec", tmp);
     let unpack_ok = if ext == "tar.xz" { let f = fs::File::create(&dec).ok(); f.map(|f| { use std::process::{Command, Stdio}; Command::new("xz").args(["-dc", &tmp]).stdout(Stdio::from(f)).stderr(Stdio::null()).status().map(|s| s.success()).unwrap_or(false) }).unwrap_or(false) }
@@ -195,7 +207,7 @@ fn archive(cfg: &Cfg, reason: &str) -> i32 {
         else { let f = fs::File::create(&dec).ok(); f.map(|f| { use std::process::{Command, Stdio}; Command::new("gunzip").args(["-c", &tmp]).stdout(Stdio::from(f)).stderr(Stdio::null()).status().map(|s| s.success()).unwrap_or(false) }).unwrap_or(false) };
     let actual = run_stdout("sha256sum", &[&dec]).0.split_whitespace().next().unwrap_or("").to_string();
     let _ = fs::remove_file(&dec);
-    if !unpack_ok || actual != digest { let _ = fs::remove_file(&tmp); logf("ARCHIVE FAILED (校验和不一致)"); return 1; }
+    if !unpack_ok || actual != digest { let _ = fs::remove_file(&tmp); logf("warn", "box.archive_failed", "ARCHIVE FAILED (校验和不一致)"); return 1; }
     let bytes = fs::metadata(&tmp).map(|m| m.len()).unwrap_or(0);
     let name = Path::new(&out).file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     let meta = fs::read_to_string(format!("{}/meta.txt", LAST)).unwrap_or_default();
@@ -204,10 +216,10 @@ fn archive(cfg: &Cfg, reason: &str) -> i32 {
         name, bytes, run_stdout("date", &["+%Y-%m-%d %H:%M:%S %Z"]).0.trim(), meta, unpack_cmd, name, unpack_cmd, name);
     let summary_path = format!("{}/.latest.{}", adir, std::process::id());
     let _ = fs::write(&summary_path, summary.as_bytes());
-    if fs::rename(&tmp, &out).is_err() { let _ = fs::remove_file(&tmp); let _ = fs::remove_file(&summary_path); logf("ARCHIVE FAILED (发布归档)"); return 1; }
+    if fs::rename(&tmp, &out).is_err() { let _ = fs::remove_file(&tmp); let _ = fs::remove_file(&summary_path); logf("warn", "box.archive_failed", "ARCHIVE FAILED (发布归档)"); return 1; }
     let latest = format!("{}/latest.txt", adir);
     let _ = fs::rename(&summary_path, &latest);
-    logf(&format!("ARCHIVED {} -> {} ({} bytes)", reason, out, bytes));
+    logf("info", "box.archived", &format!("ARCHIVED {} -> {} ({} bytes)", reason, out, bytes));
     enforce_quota(cfg, &adir, total_kb, &name);
     0
 }
@@ -248,12 +260,12 @@ fn snapshot(cfg: &Cfg, reason: &str) -> i32 {
         }
     }
     if fs::read_dir(format!("{}/auth", tmp)).map(|rd| rd.count() == 0).unwrap_or(false) { let _ = fs::remove_dir_all(format!("{}/auth", tmp)); }
-    if !non_empty_file(&format!("{}/meta.txt", tmp)) || !scrub_dir(Path::new(&tmp)) { let _ = fs::remove_dir_all(&tmp); logf("SNAPSHOT FAILED: 无法生成或脱敏快照"); return 1; }
+    if !non_empty_file(&format!("{}/meta.txt", tmp)) || !scrub_dir(Path::new(&tmp)) { let _ = fs::remove_dir_all(&tmp); logf("warn", "box.snapshot_failed", "SNAPSHOT FAILED: 无法生成或脱敏快照"); return 1; }
     let prev = format!("{}/.prev.{}", DIR, std::process::id());
     if is_dir(LAST) && fs::rename(LAST, &prev).is_err() { let _ = fs::remove_dir_all(&tmp); return 1; }
     if fs::rename(&tmp, LAST).is_err() { if is_dir(&prev) { let _ = fs::rename(&prev, LAST); } return 1; }
     let _ = fs::remove_dir_all(&prev);
-    logf(&format!("SNAPSHOT {} -> {}", reason, LAST));
+    logf("info", "box.snapshot", &format!("SNAPSHOT {} -> {}", reason, LAST));
     archive(cfg, reason)
 }
 fn report(cfg: &Cfg) -> i32 {
@@ -280,19 +292,24 @@ fn report(cfg: &Cfg) -> i32 {
     } else { println!("归档目录尚未创建"); }
     0
 }
-pub fn main_entry(args: &[String]) -> i32 {
+pub(crate) fn main_entry(args: &[String]) -> i32 {
     let cfg = Cfg::load();
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        println!("usage: net-guardian.sh box [run|snap [reason]|report|disk|clear]");
+        return 0;
+    }
     match args.first().map(|s| s.as_str()) {
         Some("snap") => snapshot(&cfg, args.get(1).map(|s| s.as_str()).unwrap_or("manual")),
         Some("report") => report(&cfg),
         Some("disk") => { println!("{}", archive_target(&cfg)); 0 }
         Some("clear") => { let _ = fs::remove_dir_all(LAST); if let Ok(rd) = fs::read_dir(DIR) { for e in rd.flatten() { if e.file_name().to_string_lossy().starts_with(".tmp.") { let _ = fs::remove_dir_all(e.path()); } } } let _ = fs::remove_dir_all(AUTH_DIR); let _ = fs::remove_dir_all(AUTH_TMP); println!("cleared (archives kept)"); 0 }
-        _ => run_loop(&cfg),
+        Some("run") | None => run_loop(&cfg),
+        Some(other) => { eprintln!("unknown box command: {}", other); eprintln!("usage: net-guardian.sh box [run|snap [reason]|report|disk|clear]"); 64 }
     }
 }
 fn run_loop(cfg: &Cfg) -> i32 {
     let mut warmed = false; let mut warm_wait = 0i64; let mut fail = 0; let mut prev_guard = false; let mut prev_ua3f = true; let mut prev_dev = String::new(); let mut last_snap = 0i64;
-    if let Some(t) = Some(archive_target(cfg)) { if !t.is_empty() { let f: Vec<&str> = t.split_whitespace().collect(); if f.len() >= 3 { logf(&format!("started; archive base={} ({}G total, {}G free)", f[0], f[1].parse::<i64>().unwrap_or(0)/1024/1024, f[2].parse::<i64>().unwrap_or(0)/1024/1024)); } } else { logf("started; no archive target, local overwrite only"); } }
+    if let Some(t) = Some(archive_target(cfg)) { if !t.is_empty() { let f: Vec<&str> = t.split_whitespace().collect(); if f.len() >= 3 { logf("notice", "box.started", &format!("started; archive base={} ({}G total, {}G free)", f[0], f[1].parse::<i64>().unwrap_or(0)/1024/1024, f[2].parse::<i64>().unwrap_or(0)/1024/1024)); } } else { logf("notice", "box.started", "started; no archive target, local overwrite only"); } }
     loop {
         let now = now_unix(); let _ = write_file(HB, &format!("{}\n", now));
         if !warmed {
@@ -311,7 +328,7 @@ fn run_loop(cfg: &Cfg) -> i32 {
             if !ua3f_up && prev_ua3f { snap = "ua3f-down".into(); }
             if !dd.is_empty() && !prev_dev.is_empty() && dd != prev_dev { snap = format!("route-shift-{}-to-{}", prev_dev, dd); }
             if !snap.is_empty() && !(last_snap > 0 && now - last_snap < cfg.snap_cooldown) { snapshot(cfg, &snap); last_snap = now; }
-            if !ua3f_up && exists(&cfg.heal_flag) { logf("HEAL: ua3f down, restarting"); let _ = run_stdout("/etc/init.d/ua3f", &["restart"]); }
+            if !ua3f_up && exists(&cfg.heal_flag) { if log_gate("/tmp/guardian-box.heal-gate", "heal", 600) { logf("info", "box.heal", "HEAL: ua3f down, restarting"); } let _ = run_stdout("/etc/init.d/ua3f", &["restart"]); }
             prev_guard = st == "degraded"; prev_ua3f = ua3f_up; prev_dev = dd;
         }
         thread::sleep(Duration::from_secs(cfg.interval));

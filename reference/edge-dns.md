@@ -1,10 +1,10 @@
 # EdgeDNS：DNS 钉住（评分 + 多 A）规则、坑与验证
 
-> **Rust 版说明**：本仓库是 `gh-campus-network` 的 Rust 版。全部功能用 Rust（std-only）重写为单二进制 `campusnet`，源码位于 `src/`，通过 `Cargo.toml` 与 `scripts/build-router.sh` 构建。本文记录规则与实测结论，与 sh 版同一套口径；部署与调用按 Rust 版实现：使用 `campusnet edge-dns`（源码 `src/edgedns.rs`，兼容包装 `/usr/libexec/edge-dns.sh` 由 `campusnet install` 生成），配置为 `scripts/edge-dns.conf.example` 与 `scripts/edge-dns.env.example`（后者只列出环境变量名；Rust 版只读进程环境变量，不读 `/etc/edge-dns.env`）。
-
-> 本文是 2026-12 在一台 ImmortalWrt 21.02 上的实测总结。
-> 目标不是"翻墙"，而是**在目标站点有多个边缘 IP、且封锁只发生在部分 IP 上时，让域名解析落到能通的那个 IP**。
-> 配套实现：`campusnet edge-dns`（`src/edgedns.rs`；兼容包装 `/usr/libexec/edge-dns.sh`），示例配置：`scripts/edge-dns.conf.example`、`scripts/edge-dns.env.example`。
+> **Rust 版说明**：本仓库是 `gh-campus-network` 的 Rust 版。全部功能用 Rust（std-only）重写为单二进制 `campusnet`，源码位于 `src/`，通过 `Cargo.toml` 与 `scripts/build-router.sh` 构建。部署与调用按 Rust 版实现：使用 `campusnet edge-dns`（源码 `src/edgedns.rs`，兼容包装 `/usr/libexec/edge-dns.sh` 由 `campusnet install` 生成），配置为 `scripts/edge-dns.conf.example` 与 `scripts/edge-dns.env.example`（后者只列出环境变量名；Rust 版只读进程环境变量，不读 `/etc/edge-dns.env`）。
+>
+> **Rust 版能力边界**：当前只支持静态 IPv4 候选——不自动从 DoH 给空候选建池、不实现域名变动分（`ch`/`cv` 仅兼容保留）、自适应节拍（`iv` 固定 `EDNS_IV_INIT`）、池收缩/变动扩池、DoH 预算与重复应答计数、IPv6 双栈；配置文件要求第三段至少一个合法 IPv4 候选，坏行会跳过并在 `--check-config` 中带行号报错。探测节拍由 cron 每分钟唤醒；扫池分档并发、批间冷却、DoH 补池（当前全挂或池小于下限时）与多 A 下发为现有实现。
+>
+> 本文 §1、§2、§8.1–§8.8、§9、§11、§12 的判定方法与坑来自 2026-12 在一台 ImmortalWrt 21.02 上的实测总结，两版通用；§3–§7、§8.9、§8.10、§10 已按 Rust 版实际行为改写，规则总表以 `src/edgedns.rs` 与 `scripts/edge-dns.env.example` 为准。
 
 ## 1. 先判定：污染、IP 黑洞、还是 SNI 封锁（不判定就动手，大概率白做）
 
@@ -78,60 +78,46 @@ done
 - 只改 **A 记录**：客户端仍然直连目标，TLS 证书仍是目标站签发的，不装 CA、不解密流量。
 - 只在**解析层**生效：设备必须真的用这台路由器当 DNS。客户端自带 DoH、或本机有第二个解析器/加速器时，可能被绕过（见 §9）。
 - 不改善带宽：它只解决"连不上/连到死 IP"，不解决"跨境链路慢"。
-- **只在"有网"时工作**：前置闸走 `/usr/libexec/net-state.sh`，`online` 之外（`captive` 被门户劫持、`offline`、`unknown`、`curfew`）一律跳过本轮。原因是断网/未认证时探针必然全灭，会被读成"这些 IP 都死了"——白换地址、白写闪存、白 HUP dnsmasq，连续 3 轮还会把所有域名一起解绑。跳过时把 `status` 全部标成 `offline`（面板显示「无网」，不探测、不动 hosts/state，保留当前 IP 与池信息）。临时关掉：`EDNS_REQUIRE_NET=0`。
+- **只在"有网"时工作**：前置闸走 `/usr/libexec/net-state.sh`，`online` 之外（`captive` 被门户劫持、`offline`、`unknown`、`curfew`）一律跳过本轮。原因是断网/未认证时探针必然全灭，会被读成"这些 IP 都死了"——白探测。跳过时把 `status` 全部标成 `offline`（面板显示「无网」，不探测、不动 hosts/state，保留当前 IP 与池信息）。临时关掉：`EDNS_REQUIRE_NET=0`。夜间静默窗口（`EDNS_NIGHT_QUIET=HH-HH`）同理，状态标 `silent`。
 - 选路策略：每个地址按「延迟 30% + 速度 70%」打分，按分排序择优；hosts 写「当前钉住 IP + 近期验证过的候选」多条 A（客户端侧多 A 池）。
 
-## 3. 评分与池规则
+## 3. 评分与池规则（Rust 版实现）
 
-- **原始分** = 0.30 × 延迟分 + 0.70 × 速度分
-  - 延迟分：≤80 ms 满分、≥1200 ms 零分，线性插值；
-  - 速度分：8–800 KB/s 对数插值；响应 <512 B 时速度记 0。
-- **分组赋分**：池 ≥7 时按名次赋分（好组 100→30，差组 20→0）；池 <7 时用绝对分，有超时记录的封顶 20；
-  「未测速且无超时」给中性分 65，不参与排名。
-- **测点老化**：测点 1800 s 过期后向 50 收敛；连续成功 ≥3 轮后超时记录逐轮衰减。
-- **淘汰规则 1**：每 3 轮打分一次，但只有池数量超过 `POOL_MAX × 80%`（默认 16 池需 ≥13 个）才生效；
-  淘汰「有超时记录 且 速度排名后 50%」的地址（跳过当前钉住地址），淘汰后池不得低于 `EDNS_POOL_MIN`（默认 4）。
-- **修剪规则 2**：池 > `EDNS_POOL_MAX` 时按评分末尾淘汰；若「无超时记录占多数」只淘汰全部有超时记录的再补删末尾若干个，两种分支都跳过当前钉住地址。
-- **测速失败**：连续 `EDNS_MEAS_FAIL_MAX` 次（默认 3）按记一次超时处理并清零。
-- **失败回落**：当前地址不通 → 按评分顺序扫池（短路）。
-  - 池内找到替代：钉住并计一次切换（`switch` +50），随后正常扩池 / 溢出修剪。
-  - **全池不可达**：持续随机选 DoH 源（腾讯 / 阿里，`/dev/urandom` 独立随机）逐个探测池外新候选；找到可用即钉住并把该地址加入池（满池时先顶掉评分最差 1 个）；探测不通的新 IP 直接丢弃，本轮结束（不轮换 / 不扩池 / 不评分）。新探测池外 IP 数达到池大小 60%（`EDNS_DOH_BUDGET_PCT`）或连续 `EDNS_DOH_NO_NEW_LIMIT`（默认 3）次无新候选应答即停。
-  - 连续 `EDNS_FAIL_ROUNDS`（默认 3）轮全不通解绑 + 退避 `EDNS_BACKOFF`（默认 600 s）。
-- **探测分批冷却**：每批最多探测 `EDNS_PROBE_BATCH`（默认 3）个不同 IP；超过一批时，批间用 `/dev/urandom` 真随机冷却 3–7 秒（`EDNS_PROBE_COOLDOWN_MIN/MAX`）再探下一批。
-- **域名变动分**：只认外部强制变动——故障后找到替代地址 +50（`switch`）；池全不可达第 1 轮 +15、连续不可达第 2 轮起每轮 +20（已钉住域名）。首次钉住与主动择优不计。1 小时半衰期指数衰减，分 `low` / `neutral` / `high` 三档（带滞回，档位变化需连续 2 轮确认）。高变档缩池所需稳定轮 ×2（`EDNS_SHRINK_ROUNDS` 默认 4 → 8 轮）、失败轮扩池上限 ×2；低变档每连续 1 个稳定轮缩 1 个（需观察满 1 小时）。
-- **节拍**：每域名独立自适应 60–300 s（`EDNS_IV_MIN=60`、`EDNS_IV_MAX=300`、`EDNS_IV_INIT=120`、`EDNS_IV_STEP=60`）：稳定轮 +60 s、切换轮 −60 s、全不通立即压到 60 s。
-- **池默认值**：`EDNS_POOL_MIN=4`、`EDNS_POOL_MAX=16`、`EDNS_POOL_GROW=2`、`EDNS_POOL_MULTI_MAX` 默认跟随 `EDNS_POOL_MAX`（16）、`EDNS_SHRINK_ROUNDS=4`、`EDNS_DUP_RETRY_POOL_MIN=3`。
-- **DoH 源**：池 ≤ `EDNS_POOL_MULTI_MAX` 时随机用腾讯 `doh.pub` 与阿里 `dns.alidns.com/resolve` 双源；第一个源给出的地址探通就短路。两源应答去重排序后完全相同且池 > `EDNS_DUP_RETRY_POOL_MIN` 时，向先请求的源再要一次。
-
-规则总表与实现细节以 `src/edgedns.rs` 与 `scripts/edge-dns.env.example` 为准。
+- **原始分** = `EDNS_W_LAT`（默认 30）× 延迟分 + `EDNS_W_SPD`（默认 70）× 速度分：
+  - 延迟分：≤`EDNS_LAT_FAST`（80 ms）满分、≥`EDNS_LAT_SLOW`（1200 ms）零分，线性插值；
+  - 速度分：≤`EDNS_SPD_SLOW`（8 KB/s）零分、≥`EDNS_SPD_FAST`（800 KB/s）满分，线性插值；响应 <512 B 时速度记 0，未测速的可用地址速度分按中性 50 计。
+- **测速**：池内多于 1 个候选时对可达候选串行测速（`--range 0-<EDNS_MEASURE_BYTES-1>`，默认 16384 字节，`EDNS_MEASURE_TIMEOUT` 默认 12 秒）；测速成功用测速延迟与速度重算分数，否则用首探延迟加中性速度分。
+- **探测判据**：评分表里超时记录 >0 的地址只做 `GET` 前 1 KB；无超时记录的地址先 `HEAD`、失败再 `GET` 前 1 KB。`curl` 返回码为 0 即算通，不看 HTTP 状态码。
+- **二次确认**：当前钉住地址只做一次首探；扫描到的其他候选在父线程回收结果后按池顺序串行再探一次，两次都通才可达。
+- **池规则**：首轮用 conf 第三段候选播种池；池大小不超过 `EDNS_POOL_MAX`（默认 16）。每轮结束若池超过 `EDNS_POOL_MAX`，保留本轮最佳地址并优先用 conf 种子补齐到上限后截断；若本轮全不可达且池小于 `EDNS_POOL_MIN`（默认 4），按 conf 顺序补候选直到下限。
+- **DoH 补池**：仅当本轮全不可达或池小于 `EDNS_POOL_MIN` 时，依次询问 `EDNS_DOH` 与 `EDNS_DOH_ALIYUN` 的 A 记录；若仍无可用地址，则对池外新候选逐个探测（同样做一次首探 + 二次确认），找到可用即加入池并钉住，最多确认到池下限/有可用为止。
+- **失败回落**：当前地址不通时按本轮评分在池内选最高分地址并钉住；全池不可达时写 `ALL-FAIL` 告警并标 `failing`，连续失败轮数写入 `$EDNS_RUN/failrounds/<域名>`。**Rust 版当前不自动解绑，也不做退避**；`unpinned` 用于池为空（无候选）的域名。
+- **不计入/未实现**：Rust 版没有分组赋分、测点老化、每 3 轮淘汰、域名变动分、自适应节拍与池收缩；`EDNS_IV_INIT` 只作为状态行 `iv` 的输出值。
+- **冷却与并发**：每批最多 `EDNS_PROBE_BATCH`（默认 3）个不同 IP，批间用 `rand_range(EDNS_PROBE_COOLDOWN_MIN, EDNS_PROBE_COOLDOWN_MAX)` 随机冷却（默认 3–7 秒，最小值小于 1 时按 1 处理）；同一 IP 本轮不重复计数/冷却。池（含当前钉住地址）≤11 为小池：当前地址串行、首个候选串行、其余最多 3 路分批并发；>11 为大池：每批 4–6 路随机并发。冷却在派发批次前由父线程累计统一等待；并发只用于首探，测速始终串行。
+- **DoH 源**：`EDNS_DOH`（默认 `https://doh.pub/dns-query`）与 `EDNS_DOH_ALIYUN`（默认 `https://dns.alidns.com/resolve`），以 `accept: application/dns-json` 查询 A 记录。
 
 ## 4. 客户端侧多 A 池（只下发验证过的地址）
 
-- `rebuild_hosts` 为每个已钉住域名写 hosts 多 A：**当前钉住 IP 排第一**，其后按池优先级列出最近 `EDNS_MULTI_A_MAX_AGE`（默认 3600 s）内有过成功探测/测速记录的池内候选。从未成功、只有超时记录或测点过期的地址不下发（`0` 关闭年龄上限，回退为全池）。
+- `rebuild_hosts` 为每个当前钉住域名写 hosts：**当前钉住 IP 排第一**，其后按池顺序列出最近 `EDNS_MULTI_A_MAX_AGE`（默认 3600 秒）内有过成功探测/测速记录的池内候选；从未成功、只有超时记录或超过年龄上限的地址不下发（`0` 关闭年龄上限，回退为全池）。池为空的域名不写 hosts（直接上游解析）。
 - `dnsmasq` 一次应答返回全部 A 记录，按查询轮转顺序（无优先级字段，轮转顺序不可控）——所以只把验证过的地址放进池。
-- hosts TTL=0，`kill -HUP $(pidof dnsmasq)` 生效；新增域名可能被旧缓存压住，校验失败时 `restart` 兜底。
-- 漂移检测按「期望集合 vs 实际集合」排序后比较（顺序不敏感）。`state` 与 hosts 不一致（被手改）立即重建；只是候选集合变化（新候选达标 / 过期）时节流到每 `EDNS_HOSTS_SYNC_INTERVAL`（默认 3600 s）重建一次，避免每轮候选进出都重写 hosts + HUP。
-- 解绑 / 退避期不写 hosts → 自动回落上游解析。
+- hosts 内容有变化时原子重写并 `/etc/init.d/dnsmasq reload` + `killall -HUP dnsmasq`（`EDNS_NO_RELOAD=1` 或 `EDNS_DRY=1` 时跳过；`EDNS_DRY=1` 时 hosts 写到 `$EDNS_RUN/dry/hosts`）。
+- 被标记为 `failing` 的域名保持旧钉住地址（Rust 版不自动解绑），但若本轮无可用地址，hosts 里仅保留已钉住的那一条。
 
 **客户端差异**：Chrome / Firefox 等浏览器连接失败后会尝试后续 A 记录；`curl` 等简单客户端可能只连首地址。自带 DoH / 私有 DNS 的客户端会完全绕过路由器解析，不在本机制覆盖范围。
 
 ## 5. 状态行契约
 
-`$EDNS_STATUS`（默认 `/tmp/edge-dns.status`）每行一个 JSON，前 5 个字段顺序固定，新增字段只追加在末尾：
+`$EDNS_STATUS`（默认 `/tmp/edge-dns.status`）每行一个 JSON，字段顺序固定，新增字段只追加在末尾：
 
 ```json
-{"h":"<域名>","st":"pinned|failing|unpinned|silent|offline","ip":"<当前地址>","n":<连续失败轮数>,"c":<本轮实探数>,"sc":<决策分>,"iv":<当前节拍秒>,"po":<池大小>,"v":<近1小时切换次数>,"ts":<时刻>,"ch":"low|neutral|high","cv":<变动分>}
+{"h":"<域名>","st":"pinned|failing|unpinned|silent|offline","ip":"<当前地址>","n":<连续失败轮数>,"c":<本轮实探数>,"sc":<决策分>,"iv":<节拍秒>,"po":<池大小>,"v":<近1小时切换次数>,"ts":<时刻>,"ch":"neutral","cv":0}
 ```
 
-- `sc`：当前地址决策分（0–100；负数表示该域名当前不评分）；
-- `iv`：该域名当前探测间隔；
-- `po`：池内地址数；
-- `v`：最近 1 小时窗口内的切换次数（重启归零）；详情页「IP更换」显示 `X 次/时`；
-- `ch`：域名变动档（`low` / `neutral` / `high`，独立于单个 IP 的质量分）；
-- `cv`：域名变动分（0–100，按 3600 s 半衰期衰减）；
-- `st` 除 `pinned` / `failing` / `unpinned` 外，还会写 `silent`（夜间静默，`EDNS_NIGHT_QUIET` 开启时）与 `offline`（无网静默）。
-- 面板只显示状态，不显示"几个 IP 可达"：探全部候选会多花请求，短路探测的计数又恒为 `1/1`，都会误导。`c` 只在 `st=failing`（全不通、没有可短路目标）时有意义。
-- 只有完整跑完一轮才整体替换状态文件；脚本中断时面板继续显示上一轮。
+- `st` 只写 `pinned` / `failing` / `unpinned` / `silent` / `offline`，与面板词表一致；旧版 `ok`/`switched`/`dead` 已废弃。
+- `c`：本轮实际探测的地址数（池内扫描加补池候选探测）；`v`：近 1 小时换址次数（记录在 `$EDNS_RUN/switch/<域名>`，重启归零）。
+- `iv` 固定输出 `EDNS_IV_INIT`（默认 120）；`ch`/`cv` 为兼容保留字段，固定 `neutral` 与 `0`（Rust 版未实现域名变动分与自适应节拍）。
+- Rust 版只支持 IPv4，不输出 `st6/ip6/...` 等 IPv6 字段。
+- 只有完整跑完一轮才整体替换状态文件；脚本中断时面板继续显示上一轮。完整字段语义见 `reference/interfaces.md`。
 
 要明细就手工探一轮（只测不改）：
 
@@ -166,16 +152,19 @@ EDNS_DRY=1 /usr/libexec/edge-dns.sh    # 干跑：落点前移到 /tmp/edge-dns/
   echo '* * * * * EDNS_CONF=/etc/wb-pin.conf EDNS_STATE=/etc/wb-pin.state EDNS_HOSTS=/etc/wb-pin.hosts EDNS_POOL=/etc/wb-pin.pool EDNS_STATUS=/tmp/dns-pin.status /usr/libexec/edge-dns.sh' ) | crontab -
 ```
 
-注意：`EDNS_STATUS` 若指向旧状态文件，面板无需改配置即可读到新数据；状态行里 `po` 是池大小、`v` 是近 1 小时切换次数。可调项全在 `scripts/edge-dns.env.example`，包含路径、池、节拍、探测超时、夜间静默与变动分参数。
+注意：`EDNS_STATUS` 若指向旧状态文件，面板无需改配置即可读到新数据；状态行里 `po` 是池大小、`v` 是近 1 小时切换次数。可调项共 31 个 `EDNS_*`，全在 `scripts/edge-dns.env.example`（路径、日志轮转、池、探测/测速刻度、冷却、夜间静默、DoH 源），且必须写在 crontab 行或进程环境里。上线前可先跑 `campusnet edge-dns --check-config`（只读，不探测、不改文件），它会打印生效参数并逐行报 `edge-dns.conf` 的格式错误。
 
 ## 7. 验证
 
 ```sh
+campusnet edge-dns --check-config        # 只读校验环境变量范围与 conf 行格式
 cat /tmp/edge-dns.status                 # 每行一个域名：st / ip / sc / iv / po / v / ch / cv / ts
 awk 'NF==2' /etc/edge-dns.hosts | sort  # 多 A：同一域名应有多行
 nslookup <域名> 127.0.0.1               # 返回当前钉住 IP + 近期验证候选（不是全池/坏 IP）
-tail -n 30 /tmp/edge-dns.log            # 评分、淘汰、切换、churn、DoH 记录
+tail -n 30 /tmp/edge-dns.log            # 一轮摘要、切换（edge.pinned）、全失败（edge.all_fail）、配置错误
 ```
+
+> Rust 版 `edge-dns` 只写文件日志，**不写 syslog**；`logread | grep edge-dns` 无输出属正常现象。日志格式、级别与轮转见 `reference/logging.md`（默认 256 KB，滚动保留 `.1`，最多两份）。
 
 面板：`/monitor/` 的 DNS 钉住卡与详情页（`detail.html`）直接读取状态行；详情页「当前IP池大小」读 `po`，「IP更换」显示近 1 小时切换次数（`X 次/时`），`st=offline` 显示「无网」。
 
@@ -243,18 +232,18 @@ cron 与手动执行可能撞车：用 `mkdir` 锁。切换要"当前 IP 可用�
 - 新地址 / 无超时记录的地址：先 HEAD，失败再 GET 前 1 KB。
 - 评分表里超时记录计数 >0 的地址：跳过 HEAD，只做 GET 前 1 KB。
 
-### 8.9 连续失败才回落
+### 8.9 连续失败的处理（Rust 版）
 
-一轮全不通就解绑，会让抖动站点在失效时反复「解绑 → 回落上游 → 再钉回」。现在要求**连续 3 轮**全部候选不可达才解绑 + 退避 600 秒；前两轮保持钉住旧地址不动，面板显示「异常」。阈值用 `EDNS_FAIL_ROUNDS` 调。
+Rust 版当前没有“连续 N 轮后解绑并退避”的状态机：当前地址与池内候选全不可达时，状态行写 `st=failing`、`n` 累计连续失败轮数，告警日志写 `edge.all_fail`，同时保留 `state` 中的旧钉住地址与 hosts 中的旧条目，下一轮继续尝试探测（有可用候选即自动恢复 `pinned`）。池为空的域名才写 `unpinned` 并回退上游解析。`EDNS_FAIL_ROUNDS`、`EDNS_BACKOFF` 等 sh 版变量 Rust 版不读取。
 
 ### 8.10 落点：哪些在闪存、哪些在 tmpfs
 
 | 类别 | 文件 | 介质 | 重启后 |
 |---|---|---|---|
 | 需跨重启保留 | `conf` / `state` / `hosts` / `pool` | `/etc`（overlay） | 保留 |
-| 一次性 | `status` / `log` / `lock` / `skip` / `fail` / `score` / `round` / `sched` / `iv` / `vol` / `churn` 等运行期文件 | `/tmp/edge-dns/`（tmpfs） | 清空 |
+| 一次性 | `status` / `log` / `log.1` / `lock` / 评分记录 / 换址记录 / 失败轮数 / 日志限频门控 | `/tmp/edge-dns/`（tmpfs） | 清空 |
 
-`EDNS_*` 环境变量只改路径、不改介质：把 `state` 指到 `/etc/wb-pin.*` 仍在 overlay 上。别为了省写入把 `state` 迁到 `/tmp`——代价是重启后所有域名一起回落上游解析，直到下一轮探测。
+`EDNS_*` 环境变量只改路径、不改介质：把 `state` 指到 `/etc/wb-pin.*` 仍在 overlay 上。别为了省写入把 `state` 迁到 `/tmp`——代价是重启后所有域名一起回落上游解析，直到下一轮探测。`EDNS_DRY=1` 时 state/hosts/pool/status/log 全部改写到 `$EDNS_RUN/dry/`，不会碰线上文件。
 
 ## 9. 客户端侧三个隐形坑
 
@@ -291,12 +280,14 @@ time /usr/libexec/edge-dns.sh        # 第 1 轮：池里还有别的地址，�
 nslookup "$HOST" 127.0.0.1          # 应恢复
 ```
 
-要验证「连续三轮才解绑」，得让**池里所有地址**都不可达——把 `state` 和 `pool` 里的地址全换成 `192.0.2.x` 再连跑三次：
+要验证全池不可达时的表现，把 `state` 和 `pool` 里的地址全换成 `192.0.2.x` 再连跑两次：
 
 ```sh
-cat /tmp/edge-dns.status             # 第 1、2 次：st=failing，n=1、2；state 仍有旧地址
-cat /tmp/edge-dns.status             # 第 3 次：st=unpinned，state 行消失
+cat /tmp/edge-dns.status             # 第 1 次：st=failing，n=1；state 仍有旧地址
+cat /tmp/edge-dns.status             # 第 2 次：st=failing，n=2；hosts 仍保留旧钉住地址
 ```
+
+Rust 版当前不会自动把 `st` 变为 `unpinned`（除非池为空）；恢复可用地址后会自动回到 `pinned`。
 
 ## 11. 回滚
 

@@ -3,7 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 #[derive(Clone)]
-pub struct Hit { pub file: String, pub line: usize, pub label: String, pub value: String, pub source: String }
+pub(crate) struct Hit { pub file: String, pub line: usize, pub label: String, pub value: String, pub source: String }
 
 const SKIP_DIRS: [&str; 4] = [".git", "tools", "node_modules", "target"];
 const SKIP_EXT: [&str; 10] = [".png", ".jpg", ".jpeg", ".webp", ".gif", ".zip", ".pcap", ".ipk", ".apk", ".pdf"];
@@ -221,7 +221,7 @@ fn secret_matches(v: &str) -> Vec<(usize, usize)> {
     out
 }
 
-pub fn audit(root: &str) -> Vec<Hit> {
+pub(crate) fn audit(root: &str) -> Vec<Hit> {
     let rootp = Path::new(root);
     let allow = load_allowlist(rootp);
     let mut hits = Vec::new();
@@ -274,22 +274,35 @@ pub fn audit(root: &str) -> Vec<Hit> {
     hits
 }
 
-pub fn run_audit(args: &[String]) -> i32 {
-    let mut quiet = false; let mut pos = Vec::new();
+fn audit_usage() -> &'static str {
+    "usage: privacy-audit [--verbose] [--quiet] [-h|--help] [ROOT]\n  默认只输出 文件:行 [标签]，不回显匹配值；--verbose 才显示原值与来源行\n  ROOT 默认 $PRIVACY_ROOT，否则当前目录"
+}
+fn check_usage() -> &'static str {
+    "usage: privacy-check [--staged] [--verbose] [-h|--help]\n  默认只输出 文件:行 [黑名单] 不回显内容；--verbose 显示命中行\n  PRIVACY_ROOT 指定仓库根；PRIVACY_REQUIRE_TERMS=1 时缺少/空 .privacy-terms 直接失败"
+}
+pub(crate) fn run_audit(args: &[String]) -> i32 {
+    let mut verbose = false; let mut pos: Vec<String> = Vec::new();
     for a in args {
-        if a == "--quiet" { quiet = true; } else if !a.starts_with("--") { pos.push(a.clone()); }
+        match a.as_str() {
+            "--verbose" | "-v" => verbose = true,
+            "--quiet" | "-q" => verbose = false,
+            "-h" | "--help" => { println!("{}", audit_usage()); return 0; }
+            _ if a.starts_with('-') => { eprintln!("privacy-audit: 未知选项: {}", a); eprintln!("{}", audit_usage()); return 64; }
+            _ => pos.push(a.clone()),
+        }
     }
-    let root = if !pos.is_empty() { pos[0].clone() } else { env::current_dir().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| ".".into()) };
+    if pos.len() > 1 { eprintln!("privacy-audit: 多余参数"); eprintln!("{}", audit_usage()); return 64; }
+    let root = if !pos.is_empty() { pos[0].clone() } else if let Ok(v) = env::var("PRIVACY_ROOT") { if v.trim().is_empty() { ".".into() } else { v } } else { env::current_dir().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| ".".into()) };
     let hits = audit(&root);
     if hits.is_empty() { println!("CLEAN — no personal data found"); return 0; }
-    if quiet {
-        let mut files: Vec<&str> = hits.iter().map(|h| h.file.as_str()).collect();
-        files.sort(); files.dedup();
-        println!("FOUND {} hit(s) in {} file(s)（--quiet：不回显匹配值）", hits.len(), files.len());
+    let mut files: Vec<&str> = hits.iter().map(|h| h.file.as_str()).collect();
+    files.sort(); files.dedup();
+    if !verbose {
+        println!("FOUND {} hit(s) in {} file(s)（默认不回显匹配值；--verbose 查看原值）", hits.len(), files.len());
         for h in &hits { println!("  {}:{} [{}]", h.file, h.line, h.label); }
         return 1;
     }
-    println!("FOUND {} hit(s):\n", hits.len());
+    println!("FOUND {} hit(s) in {} file(s)（--verbose）:\n", hits.len(), files.len());
     let mut last = "";
     for h in &hits {
         if h.file != last { println!("--- {}", h.file); last = &h.file; }
@@ -309,42 +322,108 @@ fn git_output(root: &str, args: &[&str]) -> Result<String, String> {
         Err(e) => Err(format!("无法执行 git: {}", e)),
     }
 }
-pub fn run_check(root: &str, args: &[String]) -> i32 {
-    let staged_only = !args.is_empty() && args[0] == "--staged";
-    let root = if !root.is_empty() { root.to_string() } else if let Ok(v) = env::var("PRIVACY_ROOT") { v } else { env::current_dir().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| ".".into()) };
-    let terms_path = format!("{}/.privacy-terms", root);
-    let data = match fs::read_to_string(&terms_path) { Ok(s) => s, Err(_) => { println!("SKIP: 没有 {}（本地黑名单），只依赖 privacy-audit.py", terms_path); return 0; } };
-    let terms: Vec<String> = data.lines().map(|l| l.trim_end_matches('\r')).filter(|l| !l.trim().is_empty() && !l.trim_start().starts_with('#')).map(|l| l.to_lowercase()).collect();
-    if terms.is_empty() { println!("SKIP: 黑名单为空"); return 0; }
-    let has = |line: &str| { let low = line.to_lowercase(); terms.iter().any(|t| low.contains(t)) };
-    let mut rc = 0;
-    println!("== 暂存区 ==");
-    let diff = match git_output(&root, &["diff", "--cached", "-U0"]) {
-        Ok(v) => v,
-        Err(e) => { println!("!! {}", e); return 1; }
-    };
-    let mut n = 0; let mut hit = false;
-    for line in diff.lines() {
-        if line.starts_with('+') && !line.starts_with("+++") {
-            n += 1; let full = line.to_string();
-            if has(&full) { println!("{}:{}", n, full); hit = true; }
+fn require_terms() -> bool {
+    env::var("PRIVACY_REQUIRE_TERMS").map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")).unwrap_or(false)
+}
+fn term_hit<'a>(line: &str, terms: &[&'a str]) -> Option<&'a str> {
+    let low = line.to_lowercase();
+    terms.iter().find(|t| low.contains(**t)).copied()
+}
+// 解析 `git diff -U0`：把新增行映射回 新文件:行号；输出永不包含命中内容（--verbose 时才附加）。
+fn diff_hit_lines(diff: &str, terms: &[&str], verbose: bool) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur_file = String::new();
+    let mut new_line: usize = 0;
+    let mut in_hunk = false;
+    for raw in diff.lines() {
+        let line = raw.strip_suffix('\r').unwrap_or(raw);
+        if let Some(rest) = line.strip_prefix("+++ ") {
+            cur_file = if rest == "/dev/null" { String::new() } else { rest.trim_start_matches("b/").to_string() };
+            in_hunk = false;
+            continue;
+        }
+        if line.starts_with("--- ") { in_hunk = false; continue; }
+        if line.starts_with("@@ ") {
+            // @@ -old[,n] +new[,n] @@
+            let plus = line.split_whitespace().find(|p| p.starts_with('+')).unwrap_or("+0");
+            let start: usize = plus[1..].split(',').next().unwrap_or("0").parse().unwrap_or(0);
+            new_line = start;
+            in_hunk = true;
+            continue;
+        }
+        if !in_hunk { continue; }
+        if let Some(rest) = line.strip_prefix('+') {
+            if term_hit(rest, terms).is_some() {
+                let where_ = if cur_file.is_empty() { "<unknown>".to_string() } else { cur_file.clone() };
+                if verbose { out.push(format!("{}:{} [黑名单] {}", where_, new_line, rest.chars().take(200).collect::<String>())); }
+                else { out.push(format!("{}:{} [黑名单]", where_, new_line)); }
+            }
+            new_line += 1;
+        } else if line.starts_with(' ') {
+            new_line += 1;
+        }
+        // '-' 行不占新文件行号
+    }
+    out
+}
+pub(crate) fn run_check(root: &str, args: &[String]) -> i32 {
+    let mut staged_only = false; let mut verbose = false;
+    for a in args {
+        match a.as_str() {
+            "--staged" => staged_only = true,
+            "--verbose" | "-v" => verbose = true,
+            "--quiet" | "-q" => verbose = false,
+            "-h" | "--help" => { println!("{}", check_usage()); return 0; }
+            other => { eprintln!("privacy-check: 未知参数: {}", other); eprintln!("{}", check_usage()); return 64; }
         }
     }
-    if hit { println!("!! 暂存区命中黑名单"); rc = 1; } else { println!("OK"); }
+    let root = if !root.is_empty() { root.to_string() } else if let Ok(v) = env::var("PRIVACY_ROOT") { if v.trim().is_empty() { ".".into() } else { v } } else { env::current_dir().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| ".".into()) };
+    let terms_path = format!("{}/.privacy-terms", root);
+    let req = require_terms();
+    let data = match fs::read_to_string(&terms_path) {
+        Ok(s) => s,
+        Err(_) => {
+            if req { eprintln!("FAIL: PRIVACY_REQUIRE_TERMS 已启用，但缺少 {}", terms_path); return 1; }
+            println!("SKIP: 没有 {}（本地黑名单），只依赖隐私审计", terms_path); return 0;
+        }
+    };
+    let terms: Vec<String> = data.lines().map(|l| l.trim_end_matches('\r')).filter(|l| !l.trim().is_empty() && !l.trim_start().starts_with('#')).map(|l| l.to_lowercase()).collect();
+    if terms.is_empty() {
+        if req { eprintln!("FAIL: PRIVACY_REQUIRE_TERMS 已启用，但 {} 为空", terms_path); return 1; }
+        println!("SKIP: 黑名单为空"); return 0;
+    }
+    let term_refs: Vec<&str> = terms.iter().map(|s| s.as_str()).collect();
+    let mut rc = 0;
+    println!("== 暂存区 ==");
+    let diff = match git_output(&root, &["-c", "core.quotepath=false", "diff", "--cached", "-U0"]) {
+        Ok(v) => v,
+        Err(e) => { eprintln!("!! {}", e); return 1; }
+    };
+    let hits = diff_hit_lines(&diff, &term_refs, verbose);
+    if hits.is_empty() { println!("OK"); } else {
+        for l in &hits { println!("{}", l); }
+        println!("!! 暂存区命中 {} 处", hits.len());
+        rc = 1;
+    }
     if staged_only { return rc; }
     println!("== 全部历史 ==");
-    let history = match git_output(&root, &["log", "--all", "-p"]) {
+    let history = match git_output(&root, &["-c", "core.quotepath=false", "log", "--all", "-p"]) {
         Ok(v) => v,
-        Err(e) => { println!("!! {}", e); return 1; }
+        Err(e) => { eprintln!("!! {}", e); return 1; }
     };
-    let mut hits = 0; let mut hit_lines = Vec::new(); let mut line_no = 0;
+    let mut hits = 0usize; let mut samples: Vec<String> = Vec::new(); let mut line_no = 0usize;
     for line in history.lines() {
         line_no += 1;
-        if has(line) { hits += 1; if hit_lines.len() < 5 { hit_lines.push(format!("{}:{}", line_no, line)); } }
+        if term_hit(line, &term_refs).is_some() {
+            hits += 1;
+            if samples.len() < 5 {
+                samples.push(if verbose { format!("log:{} {}", line_no, line.chars().take(200).collect::<String>()) } else { format!("log:{} [黑名单]", line_no) });
+            }
+        }
     }
     if hits > 0 {
         println!("!! 历史命中 {} 处（改工作区没用，需要重写历史）", hits);
-        for l in hit_lines { println!("{}", l); }
+        for l in samples { println!("{}", l); }
         rc = 1;
     } else { println!("OK"); }
     rc
@@ -369,5 +448,24 @@ mod tests {
         assert!(labels.contains(&"密钥赋值"));
         assert_eq!(hits.len(), 3, "hash 应被替换且不报告: {:?}", labels);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn diff_hits_map_to_new_file_line_and_never_echo_value_by_default() {
+        let diff = "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -0,0 +1,2 @@\n+top-secret-token value\n+ordinary line\n";
+        let masked = diff_hit_lines(diff, &["top-secret-token"], false);
+        assert_eq!(masked, vec!["a.txt:1 [黑名单]".to_string()]);
+        assert!(!masked[0].contains("top-secret-token"));
+        let verbose = diff_hit_lines(diff, &["top-secret-token"], true);
+        assert!(verbose[0].contains("top-secret-token value"));
+        assert!(verbose[0].starts_with("a.txt:1 "));
+    }
+
+    #[test]
+    fn diff_deleted_file_skips_added_lines_but_tracks_context() {
+        let diff = "+++ b/dir/x.sh\n@@ -5,2 +5,2 @@\n-old secretword\n+new harmless\n+secretword\n";
+        let hits = diff_hit_lines(diff, &["secretword"], false);
+        // 旧行不报；新文件第 5 行是无害行，第 6 行才命中
+        assert_eq!(hits, vec!["dir/x.sh:6 [黑名单]".to_string()]);
     }
 }

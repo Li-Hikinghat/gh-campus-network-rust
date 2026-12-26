@@ -22,8 +22,7 @@ fn ls_perm_string(perm: u32) -> String {
     String::from_utf8_lossy(&b).into_owned()
 }
 
-pub fn cred_problem() -> String {
-    let files = env_or("CRED_FILES", "/etc/config/campus-drcom /etc/config/campus-auth-guardian");
+pub(crate) fn cred_problem_files(files: &str) -> String {
     let mut out: Vec<String> = Vec::new();
     for f in files.split_whitespace() {
         let md = match fs::metadata(f) { Ok(m) if !m.is_dir() => m, _ => continue };
@@ -37,8 +36,7 @@ pub fn cred_problem() -> String {
     }
     out.join("\n")
 }
-
-pub fn jesc(s: &str) -> String {
+pub(crate) fn jesc(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
         match ch {
@@ -82,24 +80,44 @@ fn find_ts(line: &str) -> Option<String> {
     line.find("ts=").map(|pos| { let rest = &line[pos + 3..]; rest[..rest.bytes().take_while(|b| b.is_ascii_digit()).count()].to_string() })
 }
 
-pub fn health_json() -> String {
-    let ns_raw = read_opt(&env_or("NET_JSON", "/tmp/monitor.ns.json")).map(|s| s.trim().to_string()).unwrap_or_default();
+#[derive(Clone)]
+struct HealthPaths {
+    ns_json: String, gate_state: String, guard_state: String, guard_blocked: String,
+    fail_file: String, since_file: String, cred_files: String,
+}
+impl HealthPaths {
+    fn from_env() -> Self {
+        HealthPaths {
+            ns_json: env_or("NET_JSON", "/tmp/monitor.ns.json"),
+            gate_state: env_or("GATE_STATE", "/tmp/guardian-gate.state"),
+            guard_state: env_or("GUARD_STATE", "/tmp/guardian-guard.state"),
+            guard_blocked: env_or("GUARD_BLOCKED_FILE", "/tmp/guardian-guard.blocked"),
+            fail_file: env_or("FAIL_FILE", "/tmp/campus-drcom.fail"),
+            since_file: env_or("SINCE_FILE", "/tmp/monitor.bad_since"),
+            cred_files: env_or("CRED_FILES", "/etc/config/campus-drcom /etc/config/campus-auth-guardian"),
+        }
+    }
+}
+pub(crate) fn health_json() -> String { health_json_paths(&HealthPaths::from_env()) }
+fn health_json_paths(h: &HealthPaths) -> String {
+    let ns_raw = read_opt(&h.ns_json).map(|s| s.trim().to_string()).unwrap_or_default();
     let mut net_state = pick_net(&ns_raw, "state");
     if net_state.is_empty() { net_state = "unknown".into(); }
     let code = pick_net(&ns_raw, "code");
     let age = pick_net(&ns_raw, "age");
     let mut gate = String::new(); let mut gate_reason = String::new();
-    if let Some(data) = read_opt(&env_or("GATE_STATE", "/tmp/guardian-gate.state"))
+    if let Some(data) = read_opt(&h.gate_state)
         && !data.is_empty() {
             let lines: Vec<&str> = data.split('\n').collect();
             for line in &lines { if let Some(g) = first_gate_match(line) { gate = g; break; } }
             if lines.len() > 1 { gate_reason = lines[1].trim_end_matches('\r').to_string(); }
         }
     let mut guard = String::new();
-    if let Some(data) = read_opt(&env_or("GUARD_STATE", "/tmp/guardian-guard.state"))
+    if let Some(data) = read_opt(&h.guard_state)
         && !data.is_empty() { guard = data.replace(['\r', '\n'], ""); }
+    let blocked = read_opt(&h.guard_blocked).map(|s| s.trim().to_string()).unwrap_or_default();
     let mut fails: i64 = 0; let mut fage = String::new();
-    if let Some(data) = read_opt(&env_or("FAIL_FILE", "/tmp/campus-drcom.fail"))
+    if let Some(data) = read_opt(&h.fail_file)
         && !data.is_empty() {
             let mut fs_s = String::new(); let mut fts = String::new();
             for line in data.split('\n') {
@@ -112,7 +130,7 @@ pub fn health_json() -> String {
                 if fts_n > 0 { fage = (now_unix() - fts_n).to_string(); }
             }
         }
-    let cred = cred_problem();
+    let cred = cred_problem_files(&h.cred_files);
     let mut level = "ok".to_string(); let mut title = String::new(); let mut detail = String::new();
     if gate == "error" {
         level = "down".into(); title = "无法确认内网阻断规则".into(); detail = "请先断开校园出口，再检查防火墙和依赖。".into();
@@ -160,20 +178,36 @@ pub fn health_json() -> String {
         level = "warn".into(); title = "校园出口连续探测失败（已标记降级）".into();
         detail = "出口看门狗连续 3 次探测失败才打这个标记。认证许可单独判定，默认路由不变。".into();
     }
+    if !blocked.is_empty() {
+        let label = match blocked.as_str() {
+            "install-hold" => "安装中暂停",
+            "auth-lock" => "登录进行中",
+            "disabled" => "认证已禁用",
+            "offload" => "硬件加速开启",
+            _ => "认证被阻止",
+        };
+        if level == "ok" {
+            level = "warn".into();
+            title = "出口看门狗暂停工作".into();
+            detail = format!("认证被阻止（{}），看门狗暂停探测与重登，解除后自动恢复。", label);
+        } else {
+            detail.push_str(&format!(" 另：出口看门狗因「{}」暂停工作。", label));
+        }
+    }
     let since: i64 = if level == "ok" {
-        let _ = fs::write(env_or("SINCE_FILE", "/tmp/monitor.bad_since"), "0\n");
+        let _ = fs::write(&h.since_file, "0\n");
         0
     } else {
-        let raw = read_opt(&env_or("SINCE_FILE", "/tmp/monitor.bad_since")).unwrap_or_default();
+        let raw = read_opt(&h.since_file).unwrap_or_default();
         let mut v = num(raw.trim(), 0);
-        if v == 0 { v = now_unix(); let _ = fs::write(env_or("SINCE_FILE", "/tmp/monitor.bad_since"), format!("{}\n", v)); }
+        if v == 0 { v = now_unix(); let _ = fs::write(&h.since_file, format!("{}\n", v)); }
         v
     };
     format!("{{\"level\":\"{}\",\"title\":\"{}\",\"detail\":\"{}\",\"net\":\"{}\",\"code\":\"{}\",\"gate\":\"{}\",\"gate_reason\":\"{}\",\"guard\":\"{}\",\"cred\":\"{}\",\"since\":{}}}",
         level, jesc(&title), jesc(&detail), net_state, code, gate, jesc(&gate_reason), guard, jesc(&cred), since)
 }
 
-pub fn cgi_monitor() -> i32 {
+pub(crate) fn cgi_monitor() -> i32 {
     print!("Content-Type: application/json\r\nCache-Control: no-store\r\n\r\n");
     let p = env_or("MONITOR_OUT", "/tmp/monitor.json");
     match fs::read_to_string(&p) {
@@ -187,7 +221,7 @@ fn uptime_float() -> Option<f64> {
     read_trim("/proc/uptime").ok()?.split_whitespace().next()?.parse::<f64>().ok()
 }
 
-pub fn jump() -> i32 {
+pub(crate) fn jump() -> i32 {
     let method = env::var("REQUEST_METHOD").unwrap_or_default();
     if method != "GET" && method != "HEAD" {
         print!("Status: 405 Method Not Allowed\r\nAllow: GET, HEAD\r\n\r\n");
@@ -197,7 +231,7 @@ pub fn jump() -> i32 {
     if server_addr.is_empty() || !server_addr.bytes().all(|c| c.is_ascii_digit() || c == b'.') { return 1; }
     let mon = env_or("MONITOR_OUT", "/tmp/monitor.json");
     let mut ok = false;
-    if !exists("/tmp/monitor-stopped") && non_empty_file("/www/monitor/index.html")
+    if !exists(&crate::langate::monitor_stopped()) && non_empty_file("/www/monitor/index.html")
         && is_executable("/www/cgi-bin/monitor") && non_empty_file(&mon)
         && let Some(nowf) = uptime_float()
             && let Ok(data) = fs::read_to_string(&mon) {
@@ -220,7 +254,7 @@ pub fn jump() -> i32 {
     0
 }
 
-struct Collector { out: String, tmp: String, lan_if: String, wan_if: String, share: String, dev: String,
+struct Collector { out: String, lan_if: String, wan_if: String, share: String, dev: String,
     phys_if: String, r24_if: String, r5_if: String, pin: String, nap: u64,
     cnt: u64, disk: String, sharej: String, emmc: String, health: String, has_disk: bool,
     p_total: f64, p_idle: f64, p_now: f64, p_wr: f64, p_wt: f64, p_lr: f64, p_lt: f64,
@@ -229,7 +263,7 @@ struct Collector { out: String, tmp: String, lan_if: String, wan_if: String, sha
 
 impl Collector {
     fn new() -> Self {
-        Collector { out: env_or("MONITOR_OUT", "/tmp/monitor.json"), tmp: "/tmp/monitor.json.tmp".into(),
+        Collector { out: env_or("MONITOR_OUT", "/tmp/monitor.json"),
             lan_if: env_or("LAN_IF", "br-lan"), wan_if: env_or("WAN_IF", "br-campus"), share: env_or("SHARE_DIR", "/mnt/disk"),
             dev: env_or("DEV", "mmcblk0"), phys_if: env_or("PHYS_IF", "eth0"), r24_if: env_or("R24_IF", "ra0"),
             r5_if: env_or("R5_IF", "rax0"), pin: env_or("PIN_STATUS", "/tmp/edge-dns.status"),
@@ -280,10 +314,17 @@ impl Collector {
             let eol = read_trim(&format!("{}/pre_eol_info", base)).unwrap_or_default();
             self.emmc = format!("{{\"life\":\"{}\",\"eol\":\"{}\"}}", life, eol);
         }
-        let _ = netstate::state(-1);
+        // 刷新共享 netstate 缓存，并把结果落到 /tmp/monitor.ns.json 供面板/健康检查读取。
+        let st = netstate::state(-1);
+        let ns_path = env_or("NET_JSON", "/tmp/monitor.ns.json");
+        if write_atomic(&ns_path, &format!("{}\n", st.json()), 0o644).is_err()
+            && log_gate("/tmp/monitor.ns-write-fail.stamp", "fail", 600) {
+                log_msg("monitor", "warn", "monitor.ns_write_failed", &format!("写入 {} 失败", ns_path));
+            }
         let h = health_json(); if !h.is_empty() { self.health = h; }
     }
     fn pin_list(&self) -> String {
+        // PIN_STATUS 优先；/tmp/dns-pin.status 仅作旧版兼容回退（新部署不再写该文件）。
         let p = if non_empty_file(&self.pin) { self.pin.clone() } else if non_empty_file("/tmp/dns-pin.status") { "/tmp/dns-pin.status".into() } else { return String::new(); };
         let Ok(data) = fs::read_to_string(p) else { return String::new(); };
         data.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(",")
@@ -354,9 +395,10 @@ impl Collector {
             now_unix(), nowf, usage, temp, lav[0], lav[1], lav[2], mt, ma, used, if mt > 0.0 { 100.0 * used / mt } else { 0.0 },
             self.disk, self.sharej, rx, tx, wr, wt, lrx, ltx, lr, lt, self.s_rx, self.s_tx, prx, ptx, arx, atx, brx, btx,
             conn, cmax, dir, diw, drd, dwr, self.has_disk, self.emmc, plist, self.health);
-        let _ = write_atomic(&self.out, &format!("{}\n", out), 0o644);
-        // 同步一份到 /tmp/monitor.json.tmp 的兼容路径已由 rename 处理
-        let _ = &self.tmp;
+        if write_atomic(&self.out, &format!("{}\n", out), 0o644).is_err()
+            && log_gate("/tmp/monitor.write-fail.stamp", "fail", 600) {
+                log_msg("monitor", "warn", "monitor.write_failed", &format!("写入 {} 失败", self.out));
+            }
         self.p_total = total; self.p_idle = idle; self.p_now = nowf;
         self.p_wr = wr; self.p_wt = wt; self.p_lr = lr; self.p_lt = lt; self.p_dr = drd; self.p_dw = dwr;
         self.p_pr = pr; self.p_pt = pt; self.p24r = ar; self.p24t = at; self.p5r = br; self.p5t = bt; self.cnt += 1;
@@ -367,4 +409,47 @@ impl Collector {
     }
 }
 
-pub fn monitor_daemon() -> i32 { Collector::new().run() }
+pub(crate) fn monitor_daemon() -> i32 { Collector::new().run() }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmp_dir(tag: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("campusnet-monitor-{}-{}-{}", tag, std::process::id(), now_unix()));
+        let _ = fs::create_dir_all(&d);
+        d
+    }
+
+    #[test]
+    fn health_reads_net_json_not_unknown() {
+        let d = tmp_dir("health");
+        let p = |name: &str| d.join(name).to_string_lossy().into_owned();
+        fs::write(p("ns.json"), "{\"state\":\"online\",\"code\":\"204\",\"age\":\"5\",\"source\":\"cache\"}\n").unwrap();
+        let h = HealthPaths {
+            ns_json: p("ns.json"), gate_state: p("gate"), guard_state: p("guard"), guard_blocked: p("blocked"),
+            fail_file: p("fail"), since_file: p("since"), cred_files: p("no-creds"),
+        };
+        let out = health_json_paths(&h);
+        assert!(out.contains("\"net\":\"online\""), "health 应读取 netstate 缓存写入的 monitor.ns.json: {}", out);
+        assert!(!out.contains("\"net\":\"unknown\""));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn health_reports_blocked_guard_reason() {
+        let d = tmp_dir("blocked");
+        let p = |name: &str| d.join(name).to_string_lossy().into_owned();
+        fs::write(p("ns.json"), "{\"state\":\"online\",\"code\":\"204\",\"age\":\"5\",\"source\":\"cache\"}\n").unwrap();
+        fs::write(p("blocked"), "install-hold\n").unwrap();
+        let h = HealthPaths {
+            ns_json: p("ns.json"), gate_state: p("gate"), guard_state: p("guard"), guard_blocked: p("blocked"),
+            fail_file: p("fail"), since_file: p("since"), cred_files: p("no-creds"),
+        };
+        let out = health_json_paths(&h);
+        assert!(out.contains("\"level\":\"warn\""), "blocked 时健康状态应升级为 warn: {}", out);
+        assert!(out.contains("出口看门狗暂停工作"));
+        assert!(out.contains("安装中暂停"));
+        let _ = fs::remove_dir_all(&d);
+    }
+}

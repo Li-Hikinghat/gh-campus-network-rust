@@ -8,14 +8,14 @@ use std::time::Duration;
 use crate::util::*;
 use crate::{langate, netstate};
 
-pub const NAME: &str = "campus-drcom";
-pub const AUTH_DIR_DEFAULT: &str = "/overlay/guardian-box/auth";
-pub const AUTH_DIR_FALLBACK: &str = "/tmp/guardian-box-auth";
-pub const AUTH_KEEP: usize = 5;
-pub const LOCK_STALE: i64 = 180;
+pub(crate) const NAME: &str = "campus-drcom";
+pub(crate) const AUTH_DIR_DEFAULT: &str = "/overlay/guardian-box/auth";
+pub(crate) const AUTH_DIR_FALLBACK: &str = "/tmp/guardian-box-auth";
+pub(crate) const AUTH_KEEP: usize = 5;
+pub(crate) const LOCK_STALE: i64 = 180;
 
 #[derive(Clone)]
-pub struct Config {
+pub(crate) struct Config {
     pub iface: String, pub portal: String, pub acip: String, pub acname: String, pub vlan: String,
     pub userid: String, pub password: String, pub check_urls: String, pub interval: i32,
     pub return_url: String, pub enabled: String, pub quiet_start: String, pub quiet_end: String, pub max_fail: i32,
@@ -23,7 +23,7 @@ pub struct Config {
 fn uci_get(name: &str, key: &str) -> String { uci_get_full(&format!("{}.main.{}", name, key)) }
 fn uci_get_full(key: &str) -> String { crate::util::uci_get(key).unwrap_or_default() }
 
-pub fn load_creds() -> Config {
+pub(crate) fn load_creds() -> Config {
     let mut c = Config {
         iface: uci_get(NAME, "iface"), portal: uci_get(NAME, "portal"), acip: uci_get(NAME, "acip"),
         acname: uci_get(NAME, "acname"), vlan: uci_get(NAME, "vlan"),
@@ -47,25 +47,20 @@ pub fn load_creds() -> Config {
     if let Some(v) = crate::util::uci_get(&format!("{}.main.max_fail", NAME)) && !v.is_empty() { c.max_fail = num(&v, 8) as i32; }
     c
 }
-fn logf(msg: &str) {
-    log_syslog(NAME, msg);
-    println!("{} {}", local_datetime("%Y-%m-%d %H:%M:%S"), msg);
+fn logf(level: &str, event: &str, msg: &str) {
+    log_msg(NAME, level, event, msg);
+}
+fn gate(event: &str, interval: i64) -> bool {
+    log_gate(&format!("/tmp/{}.log-gate", NAME), event, interval)
 }
 fn local_datetime(fmt: &str) -> String {
     // 通过 date 命令生成本地时间字符串，避免引入时区 crate
     run_stdout("date", &[&format!("+{}", fmt)]).0.trim().to_string()
 }
-pub fn mask_id(s: &str) -> String {
-    let chars: Vec<char> = s.chars().collect();
-    if chars.len() < 8 { return "***".into(); }
-    let head: String = chars[..4].iter().collect();
-    let tail: String = chars[chars.len() - 2..].iter().collect();
-    format!("{}****{}", head, tail)
-}
 fn hb_path() -> String { env::var("CAMPUS_DRCOM_HB").ok().filter(|v| !v.is_empty()).unwrap_or_else(|| format!("/tmp/{}.hb", NAME)) }
 fn nap_chunk() -> i32 { env::var("CAMPUS_DRCOM_NAP_CHUNK").ok().filter(|v| !v.is_empty()).map(|v| num(&v, 30) as i32).unwrap_or(30) }
 fn beat() { let data = format!("{}\n", now_unix()); if write_atomic(&hb_path(), &data, 0o644).is_err() { let _ = write_file(&hb_path(), &data); } }
-pub fn nap(seconds: i32) {
+pub(crate) fn nap(seconds: i32) {
     let mut seconds = seconds.max(0);
     beat();
     let mut chunk = nap_chunk(); if chunk <= 0 { chunk = 30; }
@@ -84,7 +79,7 @@ fn hhmm_min(s: &str) -> i32 {
     let m = num(&mm, 0) as i32;
     h * 60 + m
 }
-pub fn in_quiet_hours(start: &str, end: &str, now_hhmm: &str) -> bool {
+pub(crate) fn in_quiet_hours(start: &str, end: &str, now_hhmm: &str) -> bool {
     if start.is_empty() || end.is_empty() { return false; }
     let now_min = hhmm_min(now_hhmm); let s = hhmm_min(start); let e = hhmm_min(end);
     if s <= e { now_min >= s && now_min < e } else { now_min >= s || now_min < e }
@@ -119,7 +114,7 @@ fn auth_dir() -> String {
     let _ = fs::create_dir_all(AUTH_DIR_FALLBACK);
     AUTH_DIR_FALLBACK.into()
 }
-pub fn keep_auth_evidence(cfg: &Config, http_code: &str, mut pr: String, mut tag: String) {
+pub(crate) fn keep_auth_evidence(cfg: &Config, http_code: &str, mut pr: String, mut tag: String) {
     let dir = auth_dir(); if dir.is_empty() { return; }
     let ts = local_datetime("%Y%m%d-%H%M%S").replace([':', ' '], "-");
     if tag.is_empty() { if pr.is_empty() { pr = "000".into(); } tag = format!("probe{}", pr); }
@@ -161,15 +156,15 @@ pub fn keep_auth_evidence(cfg: &Config, http_code: &str, mut pr: String, mut tag
         let stem = p.trim_end_matches(".meta");
         let _ = fs::remove_file(format!("{}.body", stem)); let _ = fs::remove_file(format!("{}.hdr", stem)); let _ = fs::remove_file(p);
     }
-    logf(&format!("auth evidence kept: {}.meta (http={} probe={})", base, http_str, pr_str));
+    logf("debug", "drcom.evidence", &format!("auth evidence kept: {}.meta (http={} probe={})", base, http_str, pr_str));
 }
 
 fn post_login(cfg: &Config) -> bool {
     let lg = langate::Gate::default(); let _ = lg.revoke();
     let ip = iface_ip(cfg);
-    if ip.is_empty() { logf(&format!("no IPv4 on {} yet, skip", cfg.iface)); return false; }
-    if cfg.userid.is_empty() || cfg.password.is_empty() { logf("account/password empty in /etc/config/campus-drcom"); return false; }
-    if cfg.vlan.is_empty() { logf("vlan empty in /etc/config/campus-drcom (uci campus-drcom.main.vlan)，从门户 302 的 Location 里取，每栋楼不同"); return false; }
+    if ip.is_empty() { if gate("drcom.wait_ipv4", 600) { logf("info", "drcom.wait_ipv4", &format!("no IPv4 on {} yet, skip", cfg.iface)); } return false; }
+    if cfg.userid.is_empty() || cfg.password.is_empty() { logf("err", "drcom.no_credentials", "account/password empty in /etc/config/campus-drcom"); return false; }
+    if cfg.vlan.is_empty() { logf("err", "drcom.no_vlan", "vlan empty in /etc/config/campus-drcom (uci campus-drcom.main.vlan)，从门户 302 的 Location 里取，每栋楼不同"); return false; }
     let mac = iface_mac(cfg); pin_portal_route(cfg);
     let qs = format!("wlanacip={}&wlanacname={}&wlanuserip={}&mac={}&vlan={}&url={}", cfg.acip, cfg.acname, ip, mac, cfg.vlan, cfg.return_url);
     let jar = format!("/tmp/campus-drcom.jar.{}", std::process::id());
@@ -178,7 +173,7 @@ fn post_login(cfg: &Config) -> bool {
     let get_url = format!("{}/webauth.do?{}", cfg.portal, qs);
     let (_, ok) = run_stdout("curl", &["-q", "-4", "--noproxy", "*", "-s", "-m", "10", "-o", "/dev/null", "-D", &hdr_tmp, "-c", &jar, &get_url]);
     if !ok {
-        logf(&format!("portal unreachable at {}", cfg.portal)); keep_auth_evidence(cfg, "", "".into(), "portal-down".into()); let _ = fs::remove_file(&jar); return false;
+        logf("warn", "drcom.portal_unreachable", &format!("portal unreachable at {}", cfg.portal)); keep_auth_evidence(cfg, "", "".into(), "portal-down".into()); let _ = fs::remove_file(&jar); return false;
     }
     let mut sid = String::new();
     if let Ok(lines) = fs::read_to_string(&jar) {
@@ -189,8 +184,8 @@ fn post_login(cfg: &Config) -> bool {
         }
     }
     let url_session = if !sid.is_empty() { format!("{}/webauth.do;JSESSIONID-BOSS-0={}?{}", cfg.portal, sid, qs) }
-        else { logf("WARN: no JSESSIONID in cookie jar, posting to plain webauth.do"); format!("{}/webauth.do?{}", cfg.portal, qs) };
-    if cfg.password.contains('\n') { logf("password contains a newline; refusing to build the login form"); let _ = fs::remove_file(&jar); return false; }
+        else { logf("warn", "drcom.no_session", "WARN: no JSESSIONID in cookie jar, posting to plain webauth.do"); format!("{}/webauth.do?{}", cfg.portal, qs) };
+    if cfg.password.contains('\n') { logf("err", "drcom.bad_password", "password contains a newline; refusing to build the login form"); let _ = fs::remove_file(&jar); return false; }
     let form_urlencode = |v: &str| -> String {
         let mut out = String::new();
         for b in v.bytes() { match b { b'A'..=b'Z'|b'a'..=b'z'|b'0'..=b'9'|b'-'|b'_'|b'.'|b'~' => out.push(b as char), b' ' => out.push('+'), _ => out.push_str(&format!("%{:02X}", b)) } }
@@ -220,12 +215,12 @@ fn post_login(cfg: &Config) -> bool {
     } else { code.clear(); }
     let _ = fs::remove_file(&hdr_tmp); let _ = fs::remove_file(&jar);
     let http_str = if code.is_empty() { "none" } else { &code };
-    logf(&format!("login attempt: user={} ip={} http={}", mask_id(&cfg.userid), ip, http_str));
+    logf("info", "drcom.login_attempt", &format!("login attempt: user={} ip={} http={}", mask_id(&cfg.userid), ip, http_str));
     thread::sleep(Duration::from_secs(3));
     let p = probe(cfg);
-    if p == "204" { logf("authenticated OK (probe 204)"); let _ = fs::remove_file(format!("/tmp/{}.hdr", NAME)); let _ = fs::remove_file(&last_path); return true; }
+    if p == "204" { logf("notice", "drcom.auth_ok", "authenticated OK (probe 204)"); let _ = fs::remove_file(format!("/tmp/{}.hdr", NAME)); let _ = fs::remove_file(&last_path); return true; }
     let pstr = if p.is_empty() { "timeout".to_string() } else { p.clone() };
-    logf(&format!("still blocked after login (probe {})", pstr));
+    logf("warn", "drcom.auth_blocked", &format!("still blocked after login (probe {})", pstr));
     keep_auth_evidence(cfg, &code, p, "".into());
     false
 }
@@ -286,9 +281,9 @@ fn lock_clean(mode: &str) {
     if has_pid { let _ = fs::remove_file(format!("{}/pid", dir)); }
     let _ = fs::remove_file(format!("{}/ts", dir)); let _ = fs::remove_file(format!("{}/uptime", dir)); let _ = fs::remove_dir(&dir);
 }
-pub struct Locker { pub locked: bool }
+pub(crate) struct Locker { pub locked: bool }
 impl Locker {
-    pub fn take(&mut self) -> bool {
+    pub(crate) fn take(&mut self) -> bool {
         let dir = lock_path();
         if let Ok(m) = fs::symlink_metadata(&dir) && m.is_dir() { lock_clean("stale"); }
         if fs::create_dir(&dir).is_err() { return false; }
@@ -299,37 +294,37 @@ impl Locker {
         let _ = write_file(&format!("{}/ts", dir), &format!("{}\n", now_unix()));
         self.locked = true; true
     }
-    pub fn drop(&mut self) { if self.locked { lock_clean("drop"); } self.locked = false; }
+    pub(crate) fn drop(&mut self) { if self.locked { lock_clean("drop"); } self.locked = false; }
 }
-pub fn run_once() -> i32 {
+pub(crate) fn run_once() -> i32 {
     let cfg = load_creds(); let mut l = Locker { locked: false };
-    if !l.take() { logf("once: another login is in progress, skip"); return 0; }
+    if !l.take() { logf("info", "drcom.once_lock", "once: another login is in progress, skip"); return 0; }
     let lg = langate::Gate::default(); let _ = lg.revoke();
-    let p = probe(&cfg); logf(&format!("once: probe {}", if p.is_empty() { "timeout" } else { &p }));
+    let p = probe(&cfg); logf("info", "drcom.once_probe", &format!("once: probe {}", if p.is_empty() { "timeout" } else { &p }));
     let ok = post_login(&cfg); l.drop(); if ok { 0 } else { 1 }
 }
-pub fn run(force_arg: bool) -> i32 {
+pub(crate) fn run(force_arg: bool) -> i32 {
     let mut cfg = load_creds(); let mut backoff = cfg.interval; let mut fails = 0; let mut force = force_arg;
-    logf(&format!("started: iface={} portal={} acname={} vlan={} interval={}s", cfg.iface, cfg.portal, cfg.acname, cfg.vlan, cfg.interval));
-    if !cfg.quiet_start.is_empty() { logf(&format!("quiet hours: {}-{} (no login attempts)", cfg.quiet_start, cfg.quiet_end)); }
+    logf("notice", "drcom.started", &format!("started: iface={} portal={} acname={} vlan={} interval={}s", cfg.iface, cfg.portal, cfg.acname, cfg.vlan, cfg.interval));
+    if !cfg.quiet_start.is_empty() { logf("info", "drcom.quiet_hours", &format!("quiet hours: {}-{} (no login attempts)", cfg.quiet_start, cfg.quiet_end)); }
     beat();
     loop {
         if let Ok(m) = fs::symlink_metadata(lock_path()) && m.is_dir() { lock_clean("stale"); }
         cfg = load_creds(); beat(); let lg = langate::Gate::default();
-        if cfg.enabled != "1" { let _ = lg.revoke(); logf("disabled in config, idling"); nap(60); continue; }
-        if iface_ip(&cfg).is_empty() { let _ = lg.revoke(); logf(&format!("waiting for IPv4 on {} (link not ready yet)", cfg.iface)); nap(10); continue; }
+        if !enabled_value(&cfg.enabled) { let _ = lg.revoke(); if gate("drcom.disabled", 600) { logf("warn", "drcom.disabled", "disabled in config, idling"); } nap(60); continue; }
+        if iface_ip(&cfg).is_empty() { let _ = lg.revoke(); if gate("drcom.wait_ipv4", 600) { logf("info", "drcom.wait_ipv4", &format!("waiting for IPv4 on {} (link not ready yet)", cfg.iface)); } nap(10); continue; }
         let p = probe_shared(&cfg);
         if p == "204" && !force { fails = 0; backoff = cfg.interval; nap(cfg.interval); continue; }
         let _ = lg.revoke();
         let hhmm = local_datetime("%H%M");
         if !force && in_quiet_hours(&cfg.quiet_start, &cfg.quiet_end, &hhmm) {
-            logf(&format!("quiet hours {}-{}, skip login (probe {})", cfg.quiet_start, cfg.quiet_end, if p.is_empty() { "timeout" } else { &p }));
+            if gate("drcom.quiet", 600) { logf("debug", "drcom.quiet_skip", &format!("quiet hours {}-{}, skip login (probe {})", cfg.quiet_start, cfg.quiet_end, if p.is_empty() { "timeout" } else { &p })); }
             nap(300); continue;
         }
-        if force { logf(&format!("forced login (probe {})", if p.is_empty() { "timeout" } else { &p })); }
+        if force { logf("info", "drcom.force_login", &format!("forced login (probe {})", if p.is_empty() { "timeout" } else { &p })); }
         let mut l = Locker { locked: false };
         if !l.take() {
-            logf(&format!("login skipped: another login is in progress (lock {})", lock_path()));
+            if gate("drcom.lock_skip", 600) { logf("info", "drcom.skip_lock", &format!("login skipped: another login is in progress (lock {})", lock_path())); }
             if backoff < cfg.interval { backoff = cfg.interval; }
             force = false; nap(backoff); continue;
         }
@@ -337,7 +332,7 @@ pub fn run(force_arg: bool) -> i32 {
         else {
             fails += 1; backoff *= 2; if backoff > 600 { backoff = 600; }
             if fails >= cfg.max_fail { backoff = 1800; }
-            logf(&format!("next retry in {}s (consecutive failures: {})", backoff, fails));
+            logf("info", "drcom.retry", &format!("next retry in {}s (consecutive failures: {})", backoff, fails));
         }
         let _ = write_file(&format!("/tmp/{}.fail", NAME), &format!("fails={} ts={}\n", fails, now_unix()));
         l.drop(); force = false; nap(backoff);

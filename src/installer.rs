@@ -7,39 +7,63 @@ use std::time::Duration;
 use crate::util::*;
 use crate::{bootorder, langate, openwrt, webui};
 
-struct Opt { userid: String, passwd: String, iface: String, acname: String, acip: String, vlan: String, portal: String, acip_set: bool, switch_x: bool }
+const SUMMARY_FILE: &str = "/tmp/campusnet-install-summary";
+fn summary_write(step: &str, status: &str) {
+    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(SUMMARY_FILE) {
+        use std::io::Write;
+        let _ = writeln!(f, "step={} status={} ts={}", step, status, now_unix());
+    }
+}
+struct Opt { userid: String, passwd: String, iface: String, acname: String, acip: String, vlan: String, portal: String, acip_set: bool, switch_x: bool, dry_run: bool }
+enum Parsed { Ok(Opt), Help, Error(String) }
 
 fn usage() -> &'static str {
 "用法:
   campusnet install <账号> <密码> --vlan <楼栋VLAN> [--switch] [--iface eth0.2]
                     [--acname hhxy] [--acip 1.1.1.1] [--portal http://1.1.1.1:8888]
+                    [--dry-run]
 
   --vlan     必填。从门户跳转的 302 Location 里取（vlan= 后面那串四位数字）
   --switch   启动看门狗后试切校园口，验证失败则恢复切换前的路由设置
-  --acip     AC（网关）地址；不给就取 --portal 里的 IP，再退回 1.1.1.1"
+  --acip     AC（网关）地址；不给就取 --portal 里的 IP，再退回 1.1.1.1
+  --dry-run  只读演练：打印计划，不写任何文件/配置、不执行 uci 或服务操作
+  退出码: 0 成功/帮助；1 执行失败；64 参数错误"
 }
-fn die(msg: &str) -> i32 { eprintln!("\n!! {}", msg); 1 }
+fn die(msg: &str) -> i32 { summary_write("failed", "failed"); eprintln!("\n!! {}", msg); 1 }
 fn say(msg: &str) { println!("\n\x1b[1m== {}\x1b[0m", msg); }
+fn step_done(step: &str) { summary_write(step, "ok"); }
 
-fn parse(args: &[String]) -> Option<Opt> {
-    let mut o = Opt { userid: String::new(), passwd: String::new(), iface: String::new(), acname: "hhxy".into(), acip: "1.1.1.1".into(), vlan: String::new(), portal: "http://1.1.1.1:8888".into(), acip_set: false, switch_x: false };
+fn parse(args: &[String]) -> Parsed {
+    let mut o = Opt { userid: String::new(), passwd: String::new(), iface: String::new(), acname: "hhxy".into(), acip: "1.1.1.1".into(), vlan: String::new(), portal: "http://1.1.1.1:8888".into(), acip_set: false, switch_x: false, dry_run: false };
     let mut i = 0;
     while i < args.len() {
         let a = args[i].as_str();
-        let next = |i: &mut usize| -> String { if *i + 1 < args.len() { *i += 1; args[*i].clone() } else { String::new() } };
-        match a {
-            "--switch" => o.switch_x = true,
-            "--iface" => o.iface = next(&mut i),
-            "--acname" => o.acname = next(&mut i),
-            "--acip" => { o.acip = next(&mut i); o.acip_set = true; }
-            "--vlan" => o.vlan = next(&mut i),
-            "--portal" => o.portal = next(&mut i),
-            "-h" | "--help" => return None,
-            _ => { if o.userid.is_empty() { o.userid = a.to_string(); } else if o.passwd.is_empty() { o.passwd = a.to_string(); } else { return None; } }
+        if a == "-h" || a == "--help" { return Parsed::Help; }
+        if a == "--switch" { o.switch_x = true; i += 1; continue; }
+        if a == "--dry-run" { o.dry_run = true; i += 1; continue; }
+        if matches!(a, "--iface" | "--acname" | "--acip" | "--vlan" | "--portal") {
+            if i + 1 >= args.len() { return Parsed::Error(format!("{} 缺少参数值", a)); }
+            i += 1;
+            let v = args[i].clone();
+            match a {
+                "--iface" => o.iface = v,
+                "--acname" => o.acname = v,
+                "--acip" => { o.acip = v; o.acip_set = true; }
+                "--vlan" => o.vlan = v,
+                "--portal" => o.portal = v,
+                _ => {}
+            }
+            i += 1;
+            continue;
         }
+        if a.starts_with('-') { return Parsed::Error(format!("未知选项: {}", a)); }
+        if o.userid.is_empty() { o.userid = a.to_string(); }
+        else if o.passwd.is_empty() { o.passwd = a.to_string(); }
+        else { return Parsed::Error(format!("多余的位置参数: {}", a)); }
         i += 1;
     }
-    if o.userid.is_empty() || o.passwd.is_empty() { None } else { Some(o) }
+    if o.userid.is_empty() || o.passwd.is_empty() { return Parsed::Error("缺少账号或密码（位置参数: <账号> <密码>）".into()); }
+    Parsed::Ok(o)
 }
 fn portal_ip(portal: &str) -> String {
     if let Some(p) = portal.find("://") { let rest = &portal[p+3..]; let ip: String = rest.chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect(); if !ip.is_empty() { return ip; } }
@@ -219,12 +243,29 @@ fn rollback_switch(old_metric: &Option<String>, old_default: &Option<String>, ro
         }
 }
 
-pub fn install(args: &[String]) -> i32 {
-    let o = match parse(args) { Some(o) => o, None => { eprintln!("{}", usage()); return 1; } };
-    if o.vlan.is_empty() { eprintln!("\n!! 缺少 --vlan：从门户跳转的 302 Location 里取（vlan= 后面那串数字），每栋楼不同"); return 1; }
+pub(crate) fn install(args: &[String]) -> i32 {
+    let o = match parse(args) {
+        Parsed::Ok(o) => o,
+        Parsed::Help => { println!("{}", usage()); return 0; }
+        Parsed::Error(e) => { eprintln!("install: {}", e); eprintln!("{}", usage()); return 64; }
+    };
+    if o.vlan.is_empty() { eprintln!("\n!! 缺少 --vlan：从门户跳转的 302 Location 里取（vlan= 后面那串数字），每栋楼不同"); eprintln!("{}", usage()); return 64; }
     let mut o = o;
     if !o.acip_set { let ip = portal_ip(&o.portal); if !ip.is_empty() { o.acip = ip; } }
     let pport = portal_port(&o.portal);
+    if o.dry_run {
+        println!("== 安装演练（--dry-run，只读，不改任何文件/配置/服务）==");
+        println!("  账号: {}（首字符+***）  密码: ***", mask_id(&o.userid));
+        println!("  门户: {}  acip: {}  acname: {}  vlan: {}", o.portal, o.acip, o.acname, o.vlan);
+        println!("  校园接口: {}  试切默认出口: {}", if o.iface.is_empty() { "eth0.2（或已有 campus）" } else { &o.iface }, if o.switch_x { "是" } else { "否" });
+        println!("  摘要文件: /dev/null（演练不写 /tmp/campusnet-install-summary）");
+        println!("计划步骤: start -> env-check -> backup(/etc/config/network.bak.<ts>) -> install-scripts -> gate-arm -> credentials -> wan-probe -> campus-interface -> firewall-zone -> portal-block -> disable-idle -> firewall-reload -> campus-drcom -> box -> watchdog -> route-switch -> complete");
+        println!("手工步骤: firewall.dsh 不会被本安装程序自动安装或执行；需要时请手工启用（campusnet firewall-dsh 或加入启动脚本）");
+        return 0;
+    }
+    let _ = fs::remove_file(SUMMARY_FILE);
+    summary_write("start", "ok");
+    println!("  确认安装: 账号 {}  密码 ***  门户 {}  acip {}  acname {}  vlan {}", mask_id(&o.userid), o.portal, o.acip, o.acname, o.vlan);
 
     say("环境检查");
     if !exists("/etc/openwrt_release") { return die("这不是 OpenWrt 系统"); }
@@ -274,6 +315,7 @@ pub fn install(args: &[String]) -> i32 {
     if !is_dir(&format!("/sys/class/net/{}", iface)) {
         return die(&format!("接口 {} 不存在，请核对校园口设备", iface));
     }
+    step_done("env-check");
 
     let ts = now_unix();
     say("备份 /etc/config/network");
@@ -281,6 +323,7 @@ pub fn install(args: &[String]) -> i32 {
     if let Err(e) = fs::copy("/etc/config/network", &bak) { return die(&format!("备份 network 失败: {}", e)); }
     if let Err(e) = fs::set_permissions(&bak, fs::Permissions::from_mode(0o600)) { return die(&format!("无法限制备份文件权限: {}", e)); }
     println!("  -> {}（600，确认无误后删除）", bak);
+    step_done("backup");
 
     say("安装脚本");
     if let Err(e) = install_binary() { return die(&format!("安装二进制失败: {}", e)); }
@@ -289,15 +332,17 @@ pub fn install(args: &[String]) -> i32 {
     if openwrt::install_assets(&assets, true, false) != 0 { return die("安装脚本失败"); }
 
     migrate_legacy();
+    step_done("install-scripts");
 
     say("先阻断 LAN 外发，保留路由器认证和 LAN 管理");
-    if let Err(e) = write_file(langate::HOLD_FILE, "") { return die(&format!("无法暂停放行: {}", e)); }
+    if let Err(e) = write_file(&langate::hold_file(), "") { return die(&format!("无法暂停放行: {}", e)); }
     if !lg.arm() { return die("无法建立 LAN 阻断规则，请先断开校园出口并检查防火墙依赖"); }
     let mut fw_ok = true;
     for (k, v) in [("firewall.guardian_gate", "include"), ("firewall.guardian_gate.type", "script"), ("firewall.guardian_gate.path", "/etc/guardian-gate.dsh"), ("firewall.guardian_gate.enabled", "1"), ("firewall.guardian_gate.reload", "1")] {
         if !uci_set_ok(&format!("{}={}", k, v)) { fw_ok = false; break; }
     }
     if !fw_ok || !uci_commit_ok("firewall") { return die("无法保存 LAN 阻断规则"); }
+    step_done("gate-arm");
 
     say("写入凭据（0600，明文）");
     if let Err(e) = OpenOptions::new().create(true).append(true).open("/etc/config/campus-drcom") {
@@ -310,7 +355,8 @@ pub fn install(args: &[String]) -> i32 {
     }
     if !c_ok || !uci_commit_ok("campus-drcom") { return die("无法保存 campus-drcom 配置"); }
     let _ = fs::set_permissions("/etc/config/campus-drcom", fs::Permissions::from_mode(0o600));
-    println!("  user={}  acip={}  acname={}  vlan={}", o.userid, o.acip, o.acname, o.vlan);
+    println!("  user={}  password=***  acip={}  acname={}  vlan={}", mask_id(&o.userid), o.acip, o.acname, o.vlan);
+    step_done("credentials");
 
     say("写探测地址（/etc/config/wan-probe，主 + 备）");
     if !exists("/etc/config/wan-probe") {
@@ -327,6 +373,7 @@ pub fn install(args: &[String]) -> i32 {
     }
     println!("  改地址：uci set wan-probe.main.check_url='http://…/generate_204'; uci commit wan-probe");
     println!("  改完要 /etc/init.d/guardian-guard restart（长驻脚本启动时只读一次）");
+    step_done("wan-probe");
 
     if new_campus {
         say("新建 campus 接口（不接收默认路由）");
@@ -341,6 +388,7 @@ pub fn install(args: &[String]) -> i32 {
     } else {
         say(&format!("保留现有 campus 接口配置（{}）", iface));
     }
+    step_done("campus-interface");
 
     say("并入 wan 防火墙区");
     let zones = uci_get("firewall.@zone[1].network").unwrap_or_default();
@@ -368,6 +416,7 @@ pub fn install(args: &[String]) -> i32 {
     }
     if !p_ok || !uci_commit_ok("firewall") { return die("保存防火墙配置失败"); }
     println!("  LAN -> {}:{}  REJECT（独立于未认证时的全出口阻断）", o.acip, pport);
+    step_done("portal-block");
 
     say("关闭空转服务的开机自启");
     let idle = ["mosdns", "tailscale", "zerotier", "shadowsocks-libev", "miniupnpd", "msd_lite", "p910nd", "wechatpush", "nettest"];
@@ -399,6 +448,7 @@ pub fn install(args: &[String]) -> i32 {
         println!("  要恢复其中某个：/etc/init.d/<名字> enable");
         println!("  本次停用：{}", disabled.join(" "));
     }
+    step_done("disable-idle");
 
     if new_campus {
         say("应用新接口");
@@ -425,6 +475,7 @@ pub fn install(args: &[String]) -> i32 {
         return die("启动闸门失败");
     }
     println!("  LAN 外发暂停，等待安装完成后重新确认校园口认证和本机处理状态");
+    step_done("firewall-reload");
 
     say("启动认证保活");
     let _ = run_stdout("/etc/init.d/campus-drcom", &["enable"]);
@@ -432,6 +483,7 @@ pub fn install(args: &[String]) -> i32 {
     thread::sleep(Duration::from_secs(8));
     let (_, dr_running) = run_stdout("pgrep", &["-f", "campusnet campus-drcom"]);
     if dr_running { println!("  campus-drcom: running"); } else { println!("  campus-drcom: NOT running"); }
+    step_done("campus-drcom");
 
     say("启动黑匣子（只读采样，不动网络）");
     let _ = run_stdout("/etc/init.d/guardian-box", &["enable"]);
@@ -440,6 +492,7 @@ pub fn install(args: &[String]) -> i32 {
     let (_, bb_running) = run_stdout("pgrep", &["-f", "campusnet net-guardian box"]);
     if bb_running { println!("  guardian-box: running"); } else { println!("  guardian-box: NOT running"); }
     println!("  看现场: sh /usr/libexec/net-guardian.sh box report");
+    step_done("box");
 
     say("装探针看门狗（cron 每 5 分钟 + 开机 75s 补一轮）");
     let cron_wd = "*/5 * * * * /usr/libexec/net-guardian.sh check";
@@ -458,6 +511,7 @@ pub fn install(args: &[String]) -> i32 {
     let _ = run_stdout("/etc/init.d/guardian-check", &["enable"]);
     println!("  看管对象：guardian-guard / diag-log / guardian-box / campus-drcom / guardian-gate");
     println!("  手工查一轮: sh /usr/libexec/net-guardian.sh check -v");
+    step_done("watchdog");
 
     say("认证结果");
     let logs = run_stdout("logread", &[]).0;
@@ -466,8 +520,7 @@ pub fn install(args: &[String]) -> i32 {
 
     let cip = iface_ipv4(&iface);
     if cip.is_empty() {
-        eprintln!("  !! {} 还没拿到地址，检查网线/端口；先不继续", iface);
-        return 1;
+        return die(&format!("{} 还没拿到地址，检查网线/端口；先不继续", iface));
     }
     println!("  校园口地址: {}", cip);
 
@@ -524,22 +577,27 @@ pub fn install(args: &[String]) -> i32 {
     }
 
     let rev_ok = { let mut g = langate::Gate::default(); g.lan(); g.revoke() };
-    if !rev_ok || fs::remove_file(langate::HOLD_FILE).is_err() {
+    if !rev_ok || fs::remove_file(langate::hold_file()).is_err() {
         return die("无法结束安装暂停，请检查 ipset 和临时目录");
     }
+    step_done("route-switch");
 
     say("统一开机顺序");
     let _ = bootorder::run(false);
 
     say("完成");
     println!("  日志: logread | grep -E 'campus-drcom|guardian-guard|guardian-gate'");
+    println!("  安装摘要: {}", SUMMARY_FILE);
     println!("  网络配置备份: /etc/config/network.bak.{}（手动回滚前请确认原线路仍可用）", ts);
     println!("  查看认证和转发状态: sh /usr/libexec/net-guardian.sh gate status");
     println!("  未认证时只在面板可用时引导普通 HTTP 到 /monitor/，否则丢弃 LAN 外发。");
+    say("手工步骤：firewall.dsh");
+    println!("  firewall.dsh 不由 install.sh 自动安装或执行；需要时手工启用（campusnet firewall-dsh 或加入启动脚本）。");
+    step_done("complete");
     0
 }
 
-pub fn monitor_install() -> i32 {
+pub(crate) fn monitor_install() -> i32 {
     if !exists("/usr/libexec/wan-probe.sh") || !exists("/usr/libexec/net-state.sh") {
         let assets = vec![
             openwrt::Asset { path: "/usr/libexec/wan-probe.sh", mode: 0o755, content: "#!/bin/sh\nexec /usr/bin/campusnet wan-probe \"$@\"\n".into() },
@@ -578,4 +636,40 @@ pub fn monitor_install() -> i32 {
     let page = run_stdout("curl", &["-s", "-m", "5", "-o", "/dev/null", "-w", "%{http_code}", &format!("http://{}/monitor/", ip)]).0.trim().to_string();
     println!("  CGI 状态: {}", cgi); println!("  页面状态: {}", page); println!(); println!("打开：http://{}/monitor/", ip);
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s(v: &[&str]) -> Vec<String> { v.iter().map(|x| x.to_string()).collect() }
+
+    #[test]
+    fn parse_help_and_errors_exit_paths() {
+        assert!(matches!(parse(&s(&["-h"])), Parsed::Help));
+        assert!(matches!(parse(&s(&["--help"])), Parsed::Help));
+        assert!(matches!(parse(&s(&["u"])), Parsed::Error(_)));
+        assert!(matches!(parse(&s(&["u", "p", "--vlan"])), Parsed::Error(_)));
+        assert!(matches!(parse(&s(&["u", "p", "--vlan", "100", "--bogus"])), Parsed::Error(_)));
+        assert!(matches!(parse(&s(&["u", "p", "--vlan", "100", "extra"])), Parsed::Error(_)));
+    }
+
+    #[test]
+    fn parse_accepts_dry_run_and_masks_account() {
+        match parse(&s(&["demo-user", "demo-pass", "--vlan", "100", "--dry-run", "--switch"])) {
+            Parsed::Ok(o) => {
+                assert!(o.dry_run && o.switch_x);
+                assert_eq!(o.vlan, "100");
+                assert_eq!(mask_id(&o.userid), "d***");
+                assert_eq!(mask_id(""), "");
+            }
+            _ => panic!("应解析成功"),
+        }
+    }
+
+    #[test]
+    fn parse_does_not_depend_on_password_like_option() {
+        // 密码位置参数若看起来像选项会被拒绝为未知选项，符合“参数错 64”
+        assert!(matches!(parse(&s(&["u", "--weird", "--vlan", "1"])), Parsed::Error(_)));
+    }
 }

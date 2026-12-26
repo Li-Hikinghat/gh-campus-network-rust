@@ -1,27 +1,33 @@
-use std::env;
 use std::fs;
 use crate::util::*;
 
-pub const AUTH_SET: &str = "LAN_GATE_AUTH";
-pub const READY_SET: &str = "LAN_GATE_READY";
-pub const PANEL_SET: &str = "LAN_GATE_PANEL";
-pub const GATE_PORT: i32 = 18081;
-pub const HOLD_FILE: &str = "/tmp/lan-gate-installing";
-pub const EPOCH_FILE: &str = "/tmp/lan-gate-revoked";
-pub const UPLINK_FILE: &str = "/tmp/lan-gate-uplink";
-pub const MONITOR_STOPPED: &str = "/tmp/monitor-stopped";
-pub const MONITOR_INDEX: &str = "/www/monitor/index.html";
-pub const MONITOR_CGI: &str = "/www/cgi-bin/monitor";
-pub const MONITOR_JSON: &str = "/tmp/monitor.json";
-pub const MONITOR_JUMP: &str = "/usr/libexec/monitor-jump/jump";
+pub(crate) const AUTH_SET: &str = "LAN_GATE_AUTH";
+pub(crate) const READY_SET: &str = "LAN_GATE_READY";
+pub(crate) const PANEL_SET: &str = "LAN_GATE_PANEL";
+pub(crate) const GATE_PORT: i32 = 18081;
+pub(crate) const HOLD_FILE: &str = "/tmp/lan-gate-installing";
+pub(crate) const EPOCH_FILE: &str = "/tmp/lan-gate-revoked";
+pub(crate) const UPLINK_FILE: &str = "/tmp/lan-gate-uplink";
+pub(crate) const MONITOR_STOPPED: &str = "/tmp/monitor-stopped";
+pub(crate) const MONITOR_INDEX: &str = "/www/monitor/index.html";
+pub(crate) const MONITOR_CGI: &str = "/www/cgi-bin/monitor";
+pub(crate) const MONITOR_JSON: &str = "/tmp/monitor.json";
+pub(crate) const MONITOR_JUMP: &str = "/usr/libexec/monitor-jump/jump";
+
+// 路径统一从环境变量取默认值：写入方与读取方共用同一组覆盖名，测试与排障可整体改道。
+pub(crate) fn hold_file() -> String { env_or("LAN_GATE_HOLD_FILE", HOLD_FILE) }
+pub(crate) fn epoch_file() -> String { env_or("LAN_GATE_EPOCH_FILE", EPOCH_FILE) }
+pub(crate) fn uplink_file() -> String { env_or("LAN_GATE_UPLINK_FILE", UPLINK_FILE) }
+pub(crate) fn monitor_stopped() -> String { env_or("MONITOR_STOPPED", MONITOR_STOPPED) }
+pub(crate) fn drcom_lock() -> String { env_or("CAMPUS_DRCOM_LOCK", "/tmp/campus-drcom.lock") }
 
 #[derive(Clone, Default)]
-pub struct Gate { pub iface: String, pub net: String, pub ip: String }
+pub(crate) struct Gate { pub iface: String, pub net: String, pub ip: String }
 
-pub fn device(name: &str) -> String { uci_l3_device(name) }
+pub(crate) fn device(name: &str) -> String { uci_l3_device(name) }
 
 impl Gate {
-    pub fn lan(&mut self) -> bool {
+    pub(crate) fn lan(&mut self) -> bool {
         let mut dev = device("lan");
         if dev.is_empty() { dev = "br-lan".into(); }
         self.iface = dev;
@@ -30,7 +36,7 @@ impl Gate {
         if let Some((ip, net)) = iface_ipv4_net(&out) { self.ip = ip; self.net = net; }
         !self.ip.is_empty() && self.net != format!("{}/0", self.ip)
     }
-    pub fn uplink(&self) -> Option<String> {
+    pub(crate) fn uplink(&self) -> Option<String> {
         let dev = device("campus");
         if dev.is_empty() { return None; }
         let out = run_stdout("ip", &["-4", "route", "show", "default"]).0;
@@ -48,37 +54,39 @@ impl Gate {
         if addr.is_empty() { return None; }
         Some(format!("{} {}", dev, addr))
     }
-    pub fn revoke(&self) -> bool {
+    pub(crate) fn revoke(&self) -> bool {
         let raw = uptime_raw().unwrap_or_default();
         let first = raw.split(' ').next().unwrap_or("").to_string();
-        let _ = write_file(EPOCH_FILE, &format!("{} {}\n", std::process::id(), first));
+        let _ = write_file(&epoch_file(), &format!("{} {}\n", std::process::id(), first));
         let (_, ok) = run_stdout("ipset", &["flush", AUTH_SET]);
         let _ = run_stdout("ipset", &["flush", READY_SET]);
         ok
     }
-    pub fn can_auth(&self) -> bool {
-        if exists(HOLD_FILE) { return false; }
-        let lock = env::var("CAMPUS_DRCOM_LOCK").unwrap_or_else(|_| "/tmp/campus-drcom.lock".into());
-        if is_dir(&lock) { return false; }
-        if uci_get("campus-drcom.main.enabled").map(|s| s.trim() != "1").unwrap_or(true) { return false; }
-        check_offload()
+    /// 认证被阻止的原因：ok / install-hold / auth-lock / disabled / offload。
+    pub(crate) fn auth_block_reason(&self) -> &'static str {
+        if exists(&hold_file()) { return "install-hold"; }
+        if is_dir(&drcom_lock()) { return "auth-lock"; }
+        if !uci_enabled("campus-drcom.main.enabled").unwrap_or(true) { return "disabled"; }
+        if !check_offload() { return "offload"; }
+        "ok"
     }
-    pub fn publish(&self, code: &str, uplink: &str, epoch: &str) -> bool {
+    pub(crate) fn can_auth(&self) -> bool { self.auth_block_reason() == "ok" }
+    pub(crate) fn publish(&self, code: &str, uplink: &str, epoch: &str) -> bool {
         if code != "204" || uplink.is_empty() || epoch.is_empty() { let _ = self.revoke(); return false; }
         let mut g = Gate::default(); if !g.lan() { let _ = self.revoke(); return false; }
         if !self.can_auth() { let _ = self.revoke(); return false; }
         let Some(up) = self.uplink() else { let _ = self.revoke(); return false; };
         if up != uplink { let _ = self.revoke(); return false; }
         if epoch != read_epoch() { let _ = self.revoke(); return false; }
-        if write_file(UPLINK_FILE, &format!("{}\n", uplink)).is_err() { let _ = self.revoke(); return false; }
+        if write_file(&uplink_file(), &format!("{}\n", uplink)).is_err() { let _ = self.revoke(); return false; }
         if !run_stdout("ipset", &["add", AUTH_SET, &g.net, "timeout", "40", "-exist"]).1 { let _ = self.revoke(); return false; }
         if epoch != read_epoch() || !self.can_auth() { let _ = self.revoke(); return false; }
         true
     }
-    pub fn authorized(&self) -> bool {
+    pub(crate) fn authorized(&self) -> bool {
         if !self.can_auth() || self.ip.is_empty() { return false; }
         let Some(current) = self.uplink() else { return false; };
-        let saved = read_trim(UPLINK_FILE).unwrap_or_default().trim().to_string();
+        let saved = read_trim(&uplink_file()).unwrap_or_default().trim().to_string();
         if current != saved { return false; }
         run_stdout("ipset", &["test", AUTH_SET, &self.ip]).1
     }
@@ -99,12 +107,12 @@ impl Gate {
         let mut ins = vec!["-t", table, "-I", hook, "1"]; ins.extend_from_slice(args);
         run(&ins).1
     }
-    pub fn block(&self) -> bool {
+    pub(crate) fn block(&self) -> bool {
         if !self.hold_rule("-C", "filter", "FORWARD") && !self.hold_rule("-I", "filter", "FORWARD") { return false; }
         if !self.hold_rule("-C", "raw", "PREROUTING") && !self.hold_rule("-I", "raw", "PREROUTING") { return false; }
         true
     }
-    pub fn ipv6(&self) -> bool {
+    pub(crate) fn ipv6(&self) -> bool {
         if !is_dir("/proc/sys/net/ipv6") { return true; }
         if !Gate::insert("ip6tables", "filter", "FORWARD", &["-i", &self.iface, "-j", "DROP"]) { return false; }
         Gate::insert("ip6tables", "raw", "PREROUTING", &["-i", &self.iface, "!", "-d", "ff02::/16", "-m", "addrtype", "!", "--dst-type", "LOCAL", "-j", "DROP"])
@@ -130,14 +138,14 @@ impl Gate {
         let mut ins = vec!["-t", table, "-I", hook, "1"]; ins.extend_from_slice(args);
         iptables(&ins).1
     }
-    pub fn redirect(&self) -> bool {
+    pub(crate) fn redirect(&self) -> bool {
         let base = ["-i", &self.iface, "-p", "tcp", "--dport", "80", "-m", "addrtype", "!", "--dst-type", "LOCAL,BROADCAST", "-m", "set", "!", "--match-set", AUTH_SET, "src", "-m", "set", "--match-set", PANEL_SET, "src"];
         let mut nat: Vec<&str> = base.to_vec(); nat.extend(["-j", "REDIRECT", "--to-ports", "18081"]);
         if !self.first("nat", "PREROUTING", PANEL_SET, &nat) { return false; }
         let mut man: Vec<&str> = base.to_vec(); man.extend(["-j", "ACCEPT"]);
         self.first("mangle", "PREROUTING", PANEL_SET, &man)
     }
-    pub fn check(&self) -> bool {
+    pub(crate) fn check(&self) -> bool {
         if is_dir("/proc/sys/net/ipv6") {
             if !ip6tables(&["-C", "FORWARD", "-i", &self.iface, "-j", "DROP"]).1 { return false; }
             if !ip6tables(&["-t", "raw", "-C", "PREROUTING", "-i", &self.iface, "!", "-d", "ff02::/16", "-m", "addrtype", "!", "--dst-type", "LOCAL", "-j", "DROP"]).1 { return false; }
@@ -151,7 +159,7 @@ impl Gate {
         if self.hold_rule("-C", "raw", "PREROUTING") { return false; }
         true
     }
-    pub fn arm(&mut self) -> bool {
+    pub(crate) fn arm(&mut self) -> bool {
         if !self.lan() { return false; }
         let _ = self.revoke();
         if !self.block() { return false; }
@@ -169,13 +177,13 @@ impl Gate {
         if !self.hold_rule("-D", "filter", "FORWARD") { return false; }
         self.check()
     }
-    pub fn update_panel(&mut self) {
+    pub(crate) fn update_panel(&mut self) {
         if self.panel_ok() && self.redirect()
-            && run_stdout("ipset", &["add", PANEL_SET, &self.net, "timeout", "25", "-exist"]).1 && !exists(MONITOR_STOPPED) { return; }
+            && run_stdout("ipset", &["add", PANEL_SET, &self.net, "timeout", "25", "-exist"]).1 && !exists(&monitor_stopped()) { return; }
         let _ = run_stdout("ipset", &["flush", PANEL_SET]);
     }
-    pub fn panel_ok(&self) -> bool {
-        if exists(MONITOR_STOPPED) || self.ip.is_empty() { return false; }
+    pub(crate) fn panel_ok(&self) -> bool {
+        if exists(&monitor_stopped()) || self.ip.is_empty() { return false; }
         if !non_empty_file(MONITOR_INDEX) || !is_executable(MONITOR_CGI) || !non_empty_file(MONITOR_JSON) || !is_executable(MONITOR_JUMP) { return false; }
         let target = format!("http://{}/monitor/", self.ip);
         match http_probe(&self.iface, &format!("http://{}/monitor/", self.ip)) {
@@ -203,7 +211,7 @@ impl Gate {
     }
 }
 
-pub fn check_offload() -> bool {
+pub(crate) fn check_offload() -> bool {
     for opt in ["flow_offloading", "flow_offloading_hw"] {
         if let Some(v) = uci_get(&format!("firewall.@defaults[0].{}", opt)) {
             match v.trim() { "1" | "on" | "yes" | "true" | "enabled" => return false, _ => {} }
@@ -213,14 +221,14 @@ pub fn check_offload() -> bool {
         && data.to_lowercase().contains("enabled") { return false; }
     true
 }
-fn read_epoch() -> String { read_trim(EPOCH_FILE).unwrap_or_default().trim().to_string() }
+fn read_epoch() -> String { read_trim(&epoch_file()).unwrap_or_default().trim().to_string() }
 
-pub fn iptables(args: &[&str]) -> (String, bool) {
+pub(crate) fn iptables(args: &[&str]) -> (String, bool) {
     let mut v = vec!["-w", "2"];
     v.extend_from_slice(args);
     run_stdout("iptables", &v)
 }
-pub fn ip6tables(args: &[&str]) -> (String, bool) {
+pub(crate) fn ip6tables(args: &[&str]) -> (String, bool) {
     let mut v = vec!["-w", "2"];
     v.extend_from_slice(args);
     run_stdout("ip6tables", &v)
@@ -245,10 +253,10 @@ fn http_probe(iface: &str, target: &str) -> Option<(String, i32, Option<String>)
     Some((body.to_string(), status, redirect))
 }
 
-pub fn revoke() -> i32 { let mut g = Gate::default(); g.lan(); if g.revoke() { 0 } else { 1 } }
-pub fn flush() -> i32 { let _ = run_stdout("ipset", &["flush", READY_SET]); let _ = run_stdout("ipset", &["flush", PANEL_SET]); 0 }
+pub(crate) fn revoke() -> i32 { let mut g = Gate::default(); g.lan(); if g.revoke() { 0 } else { 1 } }
+pub(crate) fn flush() -> i32 { let _ = run_stdout("ipset", &["flush", READY_SET]); let _ = run_stdout("ipset", &["flush", PANEL_SET]); 0 }
 
-pub fn check(args: &[String]) -> i32 {
+pub(crate) fn check(args: &[String]) -> i32 {
     let mut g = Gate::default();
     let no_restart = args.iter().any(|a| a == "--no-restart");
     g.lan();
