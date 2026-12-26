@@ -4,7 +4,7 @@
 
 高校校园网的 Dr.COM 自动认证、掉线诊断和路由器监控工具。实测环境为一台 MTK Filogic 路由器、ImmortalWrt 21.02-SNAPSHOT 和中国移动线路。电信线路未验证。
 
-[部署skill](SKILL.md) · [验收清单](SKILL.md#验收清单) · [回滚](SKILL.md#回滚) · [网络状态说明](reference/net-state.md) · [目录树](TREE.md) · [历史变更记录](CHANGELOG.md)
+[部署skill](SKILL.md) · [验收清单](SKILL.md#验收清单) · [回滚](SKILL.md#回滚) · [网络状态说明](reference/net-state.md) · [日志约定](reference/logging.md) · [对外接口](reference/interfaces.md) · [目录树](TREE.md) · [历史变更记录](CHANGELOG.md)
 
 > **安装前请备份网络和防火墙配置，保留有线 LAN 管理通道。** 即使不传 `--switch`，`campusnet install`（[src/installer.rs](src/installer.rs)）也会暂停 LAN 外发。校园口未成为默认出口时，客户端会一直无法上网。
 
@@ -49,6 +49,11 @@ ssh root@<路由器> 'chmod +x /tmp/campusnet && /tmp/campusnet install <账号>
 
 安装器会把二进制装到 `/usr/bin/campusnet`，在 `/usr/libexec/`、`/etc/init.d/`、`/etc/` 写入兼容包装、服务脚本与 `fw3` 钩子，并完成认证配置、LAN 阻断和门户屏蔽；单独安装面板用 `campusnet install-monitor`。
 
+- 先看计划不改文件：`campusnet install <账号> <密码> --vlan <楼栋VLAN> --dry-run`（不写配置、不执行 `uci` 与服务操作，账号打码为 `1***`，密码始终显示 `***`）。
+- 实跑时安装步骤写入 `/tmp/campusnet-install-summary`（每行 `step=<步骤> status=ok|failed ts=<时间>`），失败时追加 `step=failed status=failed`，排查不必只靠终端回滚。
+- 参数错误退出码 64；帮助 `campusnet install --help` 输出到 stdout 并退出 0；`campusnet --version` 输出版本。
+- `firewall.dsh`（封禁 UDP 3544）不会自动安装或执行，需要时手工运行 `campusnet firewall-dsh` 或加入启动脚本，安装开始与结束都会提示。
+
 ### 安装前检查
 
 1. **备份配置和服务清单**。记录默认路由、接口优先级、计划任务和自启服务。安装器会改写计划任务，还会关闭 Tailscale、ZeroTier、MosDNS 等服务的开机自启。
@@ -70,7 +75,9 @@ ssh root@<路由器> 'chmod +x /tmp/campusnet && /tmp/campusnet install <账号>
 
 安装[监控面板](assets/index.html)（`campusnet install-monitor`）后，从局域网打开 `http://<路由器 LAN 地址>/monitor/`。面板从 `/tmp/monitor.json` 读取快照。若读数长期不变，间隔几秒查看两次 `/cgi-bin/monitor`，确认 `up` 在增长。页面显示“实时”时也可能读到旧快照。
 
-[DNS 钉住卡片](reference/edge-dns.md)（`campusnet edge-dns`，`src/edgedns.rs`）上的“正常”表示当前地址可达，“异常”表示本轮探测全部失败，“直连”表示已恢复上游解析，“静默”“无网”表示夜间静默或当前无网、本轮未探测。默认连续 3 轮失败才解除钉住。悬停时的数字是本轮实际探测的地址数。
+[DNS 钉住卡片](reference/edge-dns.md)（`campusnet edge-dns`，`src/edgedns.rs`）上的“正常”表示当前地址可达，“异常”表示本轮探测全部失败（保留旧钉住地址，连续失败轮数见状态行 `n`），“直连”表示池为空、走上游解析，“静默”“无网”表示夜间静默或当前无网、本轮未探测。悬停时的数字（`c`）是本轮实际探测的地址数，`v` 是近 1 小时换址次数。Rust 版 `edge-dns` 只写 `/tmp/edge-dns.log`（默认 256 KB 滚动、保留两份），不写 syslog，`logread | grep edge-dns` 无输出属正常；日志与状态字段约定见[日志约定](reference/logging.md)与[对外接口](reference/interfaces.md)。
+
+`monitor-daemon` 在慢刷新时会把 `net-state` 结果原子写入 `/tmp/monitor.ns.json`，`monitor-health` 据此给出 `net/code/age`；看门狗因安装暂停、认证互斥、配置禁用或硬件加速被暂停时，健康结论会升级为告警并注明原因。
 
 ### 3.2 安装模式与资源占用
 
@@ -104,7 +111,9 @@ Rust 版只装一个 `/usr/bin/campusnet` 二进制（大小以 `scripts/build-r
 | `offline` | `000`、超时或 `noroute` | 检查网线、DHCP 地址和默认路由 |
 | `unknown` | 缺少探测配置 | 先检查 UCI 探测地址，暂时无法判断线路是否正常 |
 
-排查过去的故障可运行 `sh /usr/libexec/net-guardian.sh box report`，查看[黑匣子角色](src/blackbox.rs)保留的最近一次快照和归档位置。重要归档请验证能否解压。
+排查过去的故障可运行 `sh /usr/libexec/net-guardian.sh box report`，查看[黑匣子角色](src/blackbox.rs)保留的最近一次快照和归档位置。重要归档请验证能否解压。快照与认证留档只擦除账户名、密码和 `JSESSIONID`；VLAN、`acip`、`acname`、校园内网地址与 `gwmac` 等拓扑字段按现场约定允许保留，分享到仓库或公开渠道前仍需按 [AGENTS.md](AGENTS.md) 自行脱敏。
+
+系统日志格式统一为 `event=<事件> level=<级别> ts=<时间>`，级别与标签见[日志约定](reference/logging.md)，排障命令可从 `logread -l` 按 `user.err`/`user.warn` 筛选；`edge-dns` 日志在 `/tmp/edge-dns.log`。
 
 ## 5. 常见问题
 
@@ -123,7 +132,7 @@ Rust 版只装一个 `/usr/bin/campusnet` 二进制（大小以 `scripts/build-r
 ## 7. 安全与合规
 
 - 仅使用本人账号，不得转售、共享账号或绕过计费。项目为个人实践记录，使用风险由使用者承担。
-- `/etc/config/campus-drcom` 以明文保存口令，应仅允许 root 读写（`0600`）。配置备份、日志、快照和截图在分享前都要脱敏，提交前按[提交纪律](AGENTS.md)自检。
+- `/etc/config/campus-drcom` 以明文保存口令，应仅允许 root 读写（`0600`）。配置备份、日志、快照和截图在分享前都要脱敏：至少隐藏账户名与密码（及 `JSESSIONID`），VLAN 等拓扑字段也只在现场保留；提交前按[提交纪律](AGENTS.md)自检。
 - 各模块按配置访问校内门户、连通性探测站点、公共 DNS 和指定目标站点。目的地与用途见[合规说明](SKILL.md#合规说明本仓库所有模块通用)。
 
 ## 许可证

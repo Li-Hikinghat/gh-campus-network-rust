@@ -18,8 +18,8 @@ campus-network-rust/
 ├── .github/
 │   ├── CODEOWNERS                 # 隐私门禁相关文件（.github、tools/privacy-*、src/privacy.rs）的所有者
 │   └── workflows/
-│       ├── privacy.yml            # 提交和合并请求的隐私检查（campusnet privacy-audit + 历史扫描）
-│       └── checks.yml             # Rust 检查（最新稳定版；cargo build / test / clippy 阻塞，fmt 仅提示）
+│       ├── privacy.yml            # 提交和合并请求的隐私检查（默认打码审计 + fail-closed 不回显自检 + 历史扫描）
+│       └── checks.yml             # Rust 检查（最新稳定版；build / test / clippy 阻塞，env 示例与 CLI 自检，fmt 仅提示）
 ├── src/                           # 全部 Rust 源码；campusnet <子命令> 入口在 main.rs
 │   ├── main.rs                    # 入口与子命令分发（也按 argv[0] 兼容旧脚本名）
 │   ├── util.rs                    # 公共函数：命令执行、UCI、IP/路由、心跳、真随机区间（拒绝采样）
@@ -45,13 +45,15 @@ campus-network-rust/
 │   └── local-toolbox.html         # 本地工具箱（生成 WiFi 密码 / 查真实 UA，浏览器直接开）
 ├── scripts/
 │   ├── build-router.sh            # 交叉编译到 aarch64 musl 静态二进制（bin/campusnet-aarch64_*）
-│   ├── edge-dns.conf.example      # 候选 IP 配置样例（域名|探测URL|候选IP|测速URL）
-│   └── edge-dns.env.example       # 路径、池、节拍等可调环境变量样例（变量名与默认值清单）
+│   ├── edge-dns.conf.example      # 候选 IP 配置样例（域名|探测URL|候选IP|测速URL；Rust 版要求显式 IPv4 候选）
+│   └── edge-dns.env.example       # 31 个 EDNS_* 环境变量样例（Rust 版不自动加载，需写在 crontab 行或进程环境）
 ├── reference/
 │   ├── portal-protocol.md         # 门户协议与抓包证据
 │   ├── net-state.md               # "有网/没网"的口径：五态理由、判据顺序、调用方式
 │   ├── probe-cadence.md           # 探测节拍实测：各模块的真实间隔 + 小米设备的行为
-│   └── edge-dns.md                # DNS 钉住：判定方法、评分/池规则、客户端侧坑、故障注入与回滚
+│   ├── logging.md                 # 日志通道、级别、tag/事件、限频、轮转与隐私口径
+│   ├── interfaces.md              # edge-dns.status 契约、CLI 退出码、安装摘要、布尔语义、路径环境变量
+│   └── edge-dns.md                # DNS 钉住：判定方法、Rust 版评分/池规则、客户端侧坑、故障注入与回滚
 └── tools/
     ├── privacy-patterns.txt       # 隐私检查的匹配规则
     └── privacy-allowlist.txt      # 允许的「基础设施地址」清单

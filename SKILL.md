@@ -51,7 +51,7 @@ description: 在 OpenWrt/ImmortalWrt 上为校园网做自动认证与防共享�
 | 目的地                                                                              | 用途                                                                                  | 协议                              | 出现位置                                                                                 |
 | ----------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------- | --------------------------------- | ---------------------------------------------------------------------------------------- |
 | 腾讯云 DNSPod `doh.pub`                                                             | 取真实 A 记录做候选（绕开本地投毒）                                                   | DoH（RFC 8484，HTTPS 443）        | `edge-dns.sh`                                                                            |
-| 阿里云公共 DNS `dns.alidns.com`                                                     | 第二 DoH 源（池 ≤ `EDNS_POOL_MULTI_MAX` 时与 `doh.pub` 随机顺序请求，探到可用即短路） | DoH（HTTPS 443，`/resolve` JSON） | `edge-dns.sh`                                                                            |
+| 阿里云公共 DNS `dns.alidns.com`                                                     | 第二 DoH 源（全池不可达或池小于下限时依次询问）                                       | DoH（HTTPS 443，`/resolve` JSON） | `edge-dns.sh`                                                                            |
 | 阿里云公共 DNS `223.5.5.5`                                                          | 判本地 DNS 是否被投毒 / 线路是否断                                                    | DNS（UDP 53）                     | `diag-log.sh`                                                                            |
 | 校内门户 `http://1.1.1.1:8888/`                                                     | 用**自己的**账号做认证；外网无响应时判门户是否仍应答                                  | HTTP                              | `campus-drcom.sh`、`net-guardian.sh`                                                     |
 | `connect.rom.miui.com` / `connectivitycheck.platform.hicloud.com` 的 `generate_204` | 判认证是否真的通了（只认 204）                                                        | HTTP                              | `campus-drcom.sh`、`net-guardian.sh`、`wan-probe.sh`、`diag-log.sh` |
@@ -200,8 +200,12 @@ Rust 版用安装器一次完成二进制安装、兼容包装与 init 服务生
 ```sh
 scp bin/campusnet-aarch64_cortex-a53 root@<路由器>:/tmp/campusnet
 ssh root@<路由器> 'chmod +x /tmp/campusnet && /tmp/campusnet install <账号> <密码> --vlan <楼栋VLAN>'
-# 可选参数：--switch（试切默认出口）、--iface eth0.2、--acname hhxy、--portal http://1.1.1.1:8888
+# 可选参数：--switch（试切默认出口）、--iface eth0.2、--acname hhxy、--portal http://1.1.1.1:8888、--dry-run
+# 推荐先加 --dry-run 看计划：只读，不写任何文件/配置/服务，账号显示 1***，密码显示 ***
+# 参数错误退出 64；campusnet --version 查看版本；campusnet install --help 查看帮助
 ```
+
+实跑时安装步骤与结果写入 `/tmp/campusnet-install-summary`（每行 `step=<步骤> status=ok|failed ts=<时间>`，失败追加 `step=failed status=failed`）；`firewall.dsh` 不会自动安装或执行，需要时手工运行 `campusnet firewall-dsh`，安装开始与结束都会提示。
 
 安装器会把二进制装到 `/usr/bin/campusnet`，写入 `/etc/config/campus-drcom`（0600，`enabled` / `iface` / `portal` / `acip` / `acname` / `vlan` / `user` / `password`），生成 `/usr/libexec/campus-drcom.sh`、`/etc/init.d/campus-drcom` 等兼容文件并启动服务。只改认证参数时，等价的 UCI 写法如下（改完 `/etc/init.d/campus-drcom restart`）：
 
@@ -362,7 +366,7 @@ Rust 版没有可 `source` 的 shell 函数库：`/usr/libexec/net-state.sh` 兼
 | `diag-log.sh`     | 30±10s 真随机                                      | 复用缓存 + `nslookup www.baidu.com 223.5.5.5`                             | 诊断日志（可选）       |
 | `campus-drcom.sh` | 60s（失败退避至 1800s）                            | 复用缓存（登录后确认、`once` 才真探）                                     | 认证保活               |
 | `net-guardian.sh box` | 60s                                            | 复用缓存                                                                  | 故障取证触发           |
-| `edge-dns.sh`     | cron 1min / 每域名自适应 60–300s（夜间静默默认关） | 各域名 `https://<host>/robots.txt`（HEAD）；**无网时 0 次**               | DNS 钉住               |
+| `edge-dns.sh`     | cron 1min（`iv` 固定为 `EDNS_IV_INIT`，仅状态字段） | 各域名 `https://<host>/robots.txt`（HEAD）；**无网时 0 次**               | DNS 钉住               |
 | `ntpd`            | 64s→1024s 退避                                     | 腾讯/阿里/国家授时 NTP                                                    | 时钟                   |
 
 合计约 540 次/小时（guard 180 + diag 120 + edge-dns 各域名每 1–5 分钟一轮 + ntpd 15）；**断网期间 edge-dns 这一档归零**。外网无响应期间，看门狗每 60 秒多一次门户可达性请求（最多 60 次/小时），恢复后归零。
@@ -626,7 +630,7 @@ AutoChannelSelect=0
 | --------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | **进程 argv**   | `--data-urlencode "passwd=$PASSWORD"` 会让口令出现在 curl 的 command line 里，同机任意进程 `ps w` 可见（busybox ps 不遮挡）。现在改成把表单写成 curl 配置文件、`curl -K -` 从**管道**喂：仍由 curl 做 percent-encoding，argv 只剩 URL |
 | **磁盘 / /tmp** | 配置文件走管道，不落盘；`/tmp/$NAME.last`、`.hdr` 只有门户应答，没有请求体                                                                                                                                                            |
-| **日志**        | 账号打码（`1341****964`），完整学号不进 syslog；门户回显的 `passwd=` 在留档前擦掉                                                                                                                                                     |
+| **日志**        | 账号打码（`1***`，只隐藏账户名与密码；VLAN 等拓扑按现场约定可回显），完整学号/密码不进 syslog，门户回显的 `userId=`/`passwd=` 在留档前擦掉                                                                                                |
 | **备份 / 归档** | `/etc/config` 必然进 sysupgrade 备份、`backup.tar.gz`、LuCI 导出；`net-guardian.sh box` 归档到共享盘 = 全内网可读。所以归档前 `scrub_dir` 擦 `passwd/password/pwd/JSESSIONID`，导出的 `backup.tar.gz` 用完即删                                |
 
 ```sh
@@ -911,8 +915,9 @@ uci add_list dhcp.@dnsmasq[0].addnhosts='/etc/edge-dns.hosts'
 uci commit dhcp
 /etc/init.d/dnsmasq reload                            # 生成新配置
 ( crontab -l 2>/dev/null | grep -v '/usr/libexec/edge-dns\.sh'
-  echo '* * * * * /usr/libexec/edge-dns.sh' ) | crontab -   # 每分钟唤醒，按每域名 60–300 秒自适应节拍探测（先清旧行，重复执行也只有一条）
+  echo '* * * * * /usr/libexec/edge-dns.sh' ) | crontab -   # 每分钟唤醒；先清旧行，重复执行也只有一条
 /etc/init.d/cron restart
+/usr/libexec/edge-dns.sh --check-config                # 只读校验环境变量范围与 conf 行格式（带行号），打印生效参数
 EDNS_DRY=1 /usr/libexec/edge-dns.sh                    # 干跑：落点前移到 /tmp/edge-dns/dry，不碰线上
 /usr/libexec/edge-dns.sh                               # 实跑
 ```
@@ -933,17 +938,17 @@ EDNS_DRY=1 /usr/libexec/edge-dns.sh                    # 干跑：落点前移�
 4. 开了 UA3F 时本机所有 TCP 都被它终结，`%{time_connect}` 只有 1–2 ms（到路由器的距离），**不能用它判断目标可达**；探针必须带 `--resolve` 发完整 HTTPS。
 5. **探针必须小**：`GET 首页` / `manifest.json` 在被限速的线路上（实测 40–50 KB/s）会在超时内跑不完，被误判成"不可达"，于是每轮重钉一次 + 一次 dnsmasq HUP，形成抖动。探针只看 curl 返回码（rc=0 即算通，不看 HTTP 状态码）：新地址与无超时记录的地址先 HEAD、失败再 GET 前 1 KB；评分表里有超时记录的地址跳过 HEAD、只做 GET 前 1 KB。超时用 `EDNS_PROBE_TIMEOUT`（默认 8 s）调。同一 IP 实测：`HEAD /robots.txt` 0.18 s，`GET /manifest.json` 6 s 超时。
 
-**选路与池**：每个地址按「延迟 30% + 速度 70%」打分择优；hosts 写当前钉住 IP + 近期验证过的候选（多 A，默认 3600 s 内成功过的才下发）。池默认 4–16（`EDNS_POOL_MIN` / `EDNS_POOL_MAX`）；连续 3 轮全不通才解绑 + 退避 600 秒（`EDNS_FAIL_ROUNDS` / `EDNS_BACKOFF`），前两轮保持钉住旧地址不动，面板显示「异常」。DoH 默认双源，池 ≤ `EDNS_POOL_MULTI_MAX` 时随机顺序用腾讯 `doh.pub` 与阿里 `dns.alidns.com/resolve`，探到可用即短路。完整规则与池裁剪见 `reference/edge-dns.md` §3–§4。
+**选路与池（Rust 版实际行为）**：每个地址按 `EDNS_W_LAT`（默认 30%）延迟分 + `EDNS_W_SPD`（默认 70%）速度分打分择优；hosts 写当前钉住 IP + 近期验证过的候选（多 A，默认 3600 s 内成功过的才下发）。池默认 4–16（`EDNS_POOL_MIN` / `EDNS_POOL_MAX`）；当前地址与池内候选全不通时状态写 `failing`、连续失败轮数累计到 `n`，**Rust 版当前不自动解绑/退避**，有可用候选即恢复 `pinned`；池为空的域名写 `unpinned`。只有本轮全不可达或池小于下限时才依次询问 `EDNS_DOH` 与 `EDNS_DOH_ALIYUN` 补池。Rust 版未实现域名变动分（`ch`/`cv` 兼容保留为 `neutral`/`0`）、自适应节拍（`iv` 固定 `EDNS_IV_INIT`）、池收缩与 IPv6；conf 第三段必须显式填写 IPv4 候选，坏行由 `--check-config` 带行号报错。完整规则见 `reference/edge-dns.md` §3–§5 与 `reference/interfaces.md`。
 
-**节拍**：cron 每分钟唤醒，每域名独立自适应 60–300 s（初始 120，稳定 +60，切换 −60，全不通压到 60）；批量探测之间用 `/dev/urandom` 真随机冷却 3–7 秒，冷却在派发一批前由父线程串行等待。可达性探测按池大小分档并发：小池（≤11）最多 3 路、当前钉住地址串行，大池（>11）每批 4–6 路随机并发；并发批只做首探，二次确认由父线程按池顺序串行完成；测速始终串行。细节见 `reference/edge-dns.md` §8.7–§8.8。夜间静默默认关，需要时设 `EDNS_NIGHT_QUIET=00-07`（状态标 `silent`）。锁超过 10 分钟视为残留自动清理。
+**节拍与并发**：cron 每分钟唤醒；每批最多 `EDNS_PROBE_BATCH`（默认 3）个不同 IP，批间用 `/dev/urandom` 真随机冷却 3–7 秒，冷却在派发一批前由父线程串行等待。可达性探测按池大小分档并发：小池（≤11）当前钉住地址串行、首个候选串行、其余最多 3 路，大池（>11）每批 4–6 路随机并发；并发批只做首探，二次确认由父线程按池顺序串行完成；测速始终串行。夜间静默默认关，需要时设 `EDNS_NIGHT_QUIET=00-07`（状态标 `silent`）。锁超过 10 分钟视为残留自动清理。`edge-dns` 只写 `/tmp/edge-dns.log`（默认 256 KB 滚动保留 `.1`，最多两份），**不写 syslog**，`logread | grep edge-dns` 无输出属正常；日志格式见 `reference/logging.md`。
 
 **面板联动**：脚本每轮写 `$EDNS_STATUS`（默认 `/tmp/edge-dns.status`，每行一个 JSON），监控面板直接读它，只显示状态：
 
 | 状态       | 面板         | 含义                                                                               |
 | ---------- | ------------ | ---------------------------------------------------------------------------------- |
 | `pinned`   | `正常`（绿） | 当前钉住的地址探测通过                                                             |
-| `failing`  | `异常`（黄） | 新旧候选全不通，但还没到连续阈值，仍钉着旧地址（悬停看「新旧 N 个IP全不可达qwq」） |
-| `unpinned` | `直连`（红） | 已解绑，回落上游解析（并退避）                                                     |
+| `failing`  | `异常`（黄） | 新旧候选全不通，仍保留旧钉住地址；`n` 为连续失败轮数（悬停看「新旧 N 个IP全不可达qwq」） |
+| `unpinned` | `直连`（红） | 候选池为空，回落上游解析                                                           |
 | `silent`   | `静默`（灰） | 夜间静默，本轮未探测                                                               |
 | `offline`  | `无网`（灰） | 前置闸判非 `online`，本轮未探测                                                    |
 
@@ -1299,8 +1304,8 @@ curl -sS https://dv-g3b-emudhra.we-have-a-problem.com/                # 必须�
 - [ ] 若装了监控（选做 C）：**方向核对过**——播放视频时"无线 5G 下行"和"WAN 下行"应同时上涨，而不是只有"上行"涨
 - [ ] 若做了 DNS 钉住（选做 D）：`nslookup <host> 127.0.0.1` 返回当前钉住 IP（多 A：还含近期验证过的候选），客户端查同一域名结果一致
 - [ ] 若做了 DNS 钉住（选做 D）：`/monitor/` 的 DNS 钉住卡与 `cat /tmp/edge-dns.status`（或 `EDNS_STATUS` 指向的文件）一致；断网域名显示红色 `直连` 而不是继续装成绿
-- [ ] 若做了 DNS 钉住（选做 D）：注入不可达 IP 后能在**下一个探测轮次**（60–300 秒）内自愈；**单轮全不通不会立刻解绑**（面板显示黄色 `异常`，`n` 递增），连续 3 轮才变红 `直连`，且只解绑该域名
-- [ ] 若做了 DNS 钉住（选做 D）：`cat /etc/edge-dns.pool` 每个域名 4–16 个地址（`EDNS_POOL_MIN`–`EDNS_POOL_MAX`）；抖动域名的池子会变大、稳定域名的池子会缩到 4 个后停住
+- [ ] 若做了 DNS 钉住（选做 D）：注入不可达 IP 后能在**下一个探测轮次**（cron 每分钟）内自愈；**单轮全不通不会立刻解绑**（面板显示黄色 `异常`，`n` 递增），旧钉住地址保留直至有可用候选，且只影响该域名
+- [ ] 若做了 DNS 钉住（选做 D）：`cat /etc/edge-dns.pool` 每个域名在 `EDNS_POOL_MIN`–`EDNS_POOL_MAX`（默认 4–16）之间；非法 conf 行由 `campusnet edge-dns --check-config` 带行号报出
 - [ ] 若做了 DNS 钉住（选做 D）：改动前做过 `sysupgrade -b` 备份，并验证过 `sysupgrade -r` 能恢复
 - [ ] **已告知用户**：每天 00:00 会被统一踢下线一次，属正常，脚本 ≤60s 自动重登（若开了夜间静默则要等静默结束）
 - [ ] 若学校属于"认证成功但外网不通"的隐蔽宵禁型：夜间 `cat /tmp/guardian-guard.state` 为 `curfew`、`sh /usr/libexec/net-state.sh -g` 输出 `curfew`，面板横幅写"已认证但外网不通（疑似隐蔽宵禁）"；外网恢复后标记自动清除

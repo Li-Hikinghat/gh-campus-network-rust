@@ -6,18 +6,18 @@ use std::path::Path;
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub fn env_or(key: &str, def: &str) -> String {
+pub(crate) fn env_or(key: &str, def: &str) -> String {
     match env::var(key) {
         Ok(v) if !v.is_empty() => v,
         _ => def.to_string(),
     }
 }
 
-pub fn now_unix() -> i64 {
+pub(crate) fn now_unix() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
 }
 
-pub fn num(s: &str, def: i64) -> i64 {
+pub(crate) fn num(s: &str, def: i64) -> i64 {
     let t = s.trim();
     if t.is_empty() { return def; }
     let b = t.strip_prefix('-').unwrap_or(t);
@@ -25,25 +25,25 @@ pub fn num(s: &str, def: i64) -> i64 {
     t.parse::<i64>().unwrap_or(def)
 }
 
-pub fn read_string(path: &str) -> Result<String, String> {
+pub(crate) fn read_string(path: &str) -> Result<String, String> {
     fs::read_to_string(path).map_err(|e| e.to_string())
 }
-pub fn read_trim(path: &str) -> Result<String, String> {
+pub(crate) fn read_trim(path: &str) -> Result<String, String> {
     fs::read_to_string(path).map(|s| s.trim().to_string()).map_err(|e| e.to_string())
 }
-pub fn exists(path: &str) -> bool { Path::new(path).exists() }
-pub fn is_dir(path: &str) -> bool { Path::new(path).is_dir() }
-pub fn non_empty_file(path: &str) -> bool {
+pub(crate) fn exists(path: &str) -> bool { Path::new(path).exists() }
+pub(crate) fn is_dir(path: &str) -> bool { Path::new(path).is_dir() }
+pub(crate) fn non_empty_file(path: &str) -> bool {
     match fs::metadata(path) { Ok(m) => m.is_file() && m.len() > 0, Err(_) => false }
 }
-pub fn is_executable(path: &str) -> bool {
+pub(crate) fn is_executable(path: &str) -> bool {
     match fs::metadata(path) { Ok(m) => m.is_file() && (m.permissions().mode() & 0o111) != 0, Err(_) => false }
 }
-pub fn write_file(path: &str, data: &str) -> Result<(), String> {
+pub(crate) fn write_file(path: &str, data: &str) -> Result<(), String> {
     if let Some(p) = Path::new(path).parent() { let _ = fs::create_dir_all(p); }
     fs::write(path, data).map_err(|e| e.to_string())
 }
-pub fn write_atomic(path: &str, data: &str, mode: u32) -> Result<(), String> {
+pub(crate) fn write_atomic(path: &str, data: &str, mode: u32) -> Result<(), String> {
     let tmp = format!("{}.{}", path, std::process::id());
     if let Some(p) = Path::new(path).parent() { let _ = fs::create_dir_all(p); }
     let mut f = fs::File::create(&tmp).map_err(|e| e.to_string())?;
@@ -53,14 +53,14 @@ pub fn write_atomic(path: &str, data: &str, mode: u32) -> Result<(), String> {
 }
 
 /// 运行命令并返回 stdout（失败时也返回已捕获输出，bool 表示是否成功）。
-pub fn run_stdout(name: &str, args: &[&str]) -> (String, bool) {
+pub(crate) fn run_stdout(name: &str, args: &[&str]) -> (String, bool) {
     match Command::new(name).args(args).output() {
         Ok(o) => (String::from_utf8_lossy(&o.stdout).into_owned(), o.status.success()),
         Err(_) => (String::new(), false),
     }
 }
 
-pub fn look_path(name: &str) -> bool {
+pub(crate) fn look_path(name: &str) -> bool {
     if name.contains('/') { return Path::new(name).exists(); }
     if let Ok(path) = env::var("PATH") {
         for dir in path.split(':') {
@@ -73,40 +73,74 @@ pub fn look_path(name: &str) -> bool {
     false
 }
 
-pub fn pidof(name: &str) -> Vec<String> {
+pub(crate) fn pidof(name: &str) -> Vec<String> {
     let (out, ok) = run_stdout("pidof", &[name]);
     if !ok { return vec![]; }
     out.split_whitespace().map(|s| s.to_string()).collect()
 }
 
-pub fn log_syslog(tag: &str, msg: &str) {
+/// 统一日志：syslog 一行 `event=<事件> level=<级别> ts=<epoch> <正文>`，带 `-p user.<级别>`。
+pub(crate) fn log_msg(tag: &str, level: &str, event: &str, msg: &str) {
+    let line = format!("event={} level={} ts={} {}", event, level, now_unix(), msg);
     if look_path("logger") {
-        let _ = Command::new("logger").args(["-t", tag, "--", msg]).status();
+        let _ = Command::new("logger").args(["-t", tag, "-p", &format!("user.{}", level), "--", &line]).status();
     } else {
-        eprintln!("{}: {}", tag, msg);
+        eprintln!("{}: {}", tag, line);
     }
 }
 
-pub fn uptime_raw() -> Result<String, String> { read_trim("/proc/uptime") }
-pub fn uptime_seconds() -> Result<i64, String> {
+/// 简单限频：<key_path> 里存 `<ts> <state>`；状态变化必记，状态不变时每 interval 秒最多一条。
+pub(crate) fn log_gate(key_path: &str, state: &str, interval: i64) -> bool {
+    let now = now_unix();
+    if let Ok(raw) = fs::read_to_string(key_path) {
+        let raw = raw.trim();
+        if let Some((ts_s, last)) = raw.split_once(' ')
+            && last == state
+            && now - num(ts_s, 0) < interval {
+                return false;
+            }
+    }
+    if let Some(p) = Path::new(key_path).parent() { let _ = fs::create_dir_all(p); }
+    let _ = write_atomic(key_path, &format!("{} {}\n", now, state), 0o644);
+    true
+}
+
+/// 布尔开关统一语义：1/true/yes/on/enabled（大小写不敏感）为真。
+pub(crate) fn enabled_value(s: &str) -> bool {
+    matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on" | "enabled")
+}
+pub(crate) fn uci_enabled(path: &str) -> Option<bool> {
+    uci_get(path).map(|v| enabled_value(&v))
+}
+
+/// 账号打码统一口径：只保留首字符，其后一律 `***`；空串返回空串。密码任何形式都不输出。
+pub(crate) fn mask_id(s: &str) -> String {
+    match s.chars().next() {
+        Some(c) => format!("{}***", c),
+        None => String::new(),
+    }
+}
+
+pub(crate) fn uptime_raw() -> Result<String, String> { read_trim("/proc/uptime") }
+pub(crate) fn uptime_seconds() -> Result<i64, String> {
     let s = read_trim("/proc/uptime")?;
     let first = s.split_whitespace().next().unwrap_or("0");
     Ok(first.parse::<f64>().unwrap_or(0.0) as i64)
 }
 
-pub fn start_ticks_from_stat(stat: &str) -> i64 {
+pub(crate) fn start_ticks_from_stat(stat: &str) -> i64 {
     // /proc/<pid>/stat 第 22 字段；先跳过 comm 中的空格和括号
     let after = match stat.rfind(')') { Some(i) => &stat[i + 2..], None => return 0 };
     let f: Vec<&str> = after.split_whitespace().collect();
     if f.len() < 20 { return 0; }
     f[19].parse::<i64>().unwrap_or(0)
 }
-pub fn proc_start_ticks(pid: i32) -> Result<i64, String> {
+pub(crate) fn proc_start_ticks(pid: i32) -> Result<i64, String> {
     let s = read_string(&format!("/proc/{}/stat", pid))?;
     Ok(start_ticks_from_stat(&s))
 }
 
-pub fn rand_range(lo: i64, hi: i64) -> Option<i64> {
+pub(crate) fn rand_range(lo: i64, hi: i64) -> Option<i64> {
     if hi < lo { return None; }
     let n = (hi - lo + 1) as u64;
     if n == 0 || n > (1u64 << 32) { return None; }
@@ -123,9 +157,10 @@ pub fn rand_range(lo: i64, hi: i64) -> Option<i64> {
 }
 
 
-pub fn redact_secrets(text: &str, with_session: bool) -> String {
+pub(crate) fn redact_secrets(text: &str, with_session: bool) -> String {
     let mut out = text.to_string();
-    for key in ["passwd=", "password=", "pwd="] {
+    // 只隐藏账户名与密码（含等号/引号/URL 编码表单里的写法）；vlan、acip、gwmac 等拓扑字段按约定保留。
+    for key in ["passwd=", "password=", "pwd=", "userid=", "username=", "user=", "account="] {
         out = redact_ci(&out, key, "***");
     }
     if with_session {
@@ -147,9 +182,17 @@ fn redact_ci(text: &str, key: &str, repl: &str) -> String {
         out.push_str(&text[last..after]);
         out.push_str(repl);
         let mut end = after;
-        while end < bytes.len() && !bytes[end].is_ascii_whitespace()
-            && !matches!(bytes[end], b'&' | b';' | b'"' | b'\'' | b'<' | b'>')
-        { end += 1; }
+        // UCI show 的值常被单引号或双引号包住；带引号时整段值（含引号）一起替换，避免只换掉开引号。
+        if end < bytes.len() && (bytes[end] == b'\'' || bytes[end] == b'"') {
+            let quote = bytes[end];
+            end += 1;
+            while end < bytes.len() && bytes[end] != quote { end += 1; }
+            if end < bytes.len() { end += 1; }
+        } else {
+            while end < bytes.len() && !bytes[end].is_ascii_whitespace()
+                && !matches!(bytes[end], b'&' | b';' | b'"' | b'\'' | b'<' | b'>')
+            { end += 1; }
+        }
         last = end;
         search = end;
     }
@@ -157,17 +200,17 @@ fn redact_ci(text: &str, key: &str, repl: &str) -> String {
     out
 }
 
-pub fn uci_get(path: &str) -> Option<String> {
+pub(crate) fn uci_get(path: &str) -> Option<String> {
     let (out, ok) = run_stdout("uci", &["-q", "get", path]);
     if !ok { return None; }
     let v = out.trim_end_matches('\n').to_string();
     Some(v)
 }
-pub fn uci_get_def(path: &str, def: &str) -> String {
+pub(crate) fn uci_get_def(path: &str, def: &str) -> String {
     match uci_get(path) { Some(v) if !v.is_empty() => v, _ => def.to_string() }
 }
 
-pub fn service_field(raw: &str, svc: &str, instance: &str, key: &str) -> String {
+pub(crate) fn service_field(raw: &str, svc: &str, instance: &str, key: &str) -> String {
     // 从 ubus/service JSON 中尽量提取 "<svc>":{... "<instance>":{... "key":"value"}}
     let svc_pos = match raw.find(&format!("\"{}\"", svc)) { Some(p) => p, None => return String::new() };
     let tail = &raw[svc_pos..];
@@ -186,7 +229,7 @@ pub fn service_field(raw: &str, svc: &str, instance: &str, key: &str) -> String 
     String::new()
 }
 
-pub fn interface_status_field(raw: &str, key: &str) -> String {
+pub(crate) fn interface_status_field(raw: &str, key: &str) -> String {
     let pat = format!("\"{}\":", key);
     if let Some(p) = raw.find(&pat) {
         let v = raw[p + pat.len()..].trim_start();
@@ -200,7 +243,7 @@ pub fn interface_status_field(raw: &str, key: &str) -> String {
     String::new()
 }
 
-pub fn uci_l3_device(name: &str) -> String {
+pub(crate) fn uci_l3_device(name: &str) -> String {
     let (out, ok) = run_stdout("ubus", &["call", &format!("network.interface.{}", name), "status"]);
     if ok && !out.trim().is_empty() {
         let l3 = interface_status_field(&out, "l3_device");
@@ -211,17 +254,17 @@ pub fn uci_l3_device(name: &str) -> String {
     String::new()
 }
 
-pub fn uci_nexthop(name: &str) -> String {
+pub(crate) fn uci_nexthop(name: &str) -> String {
     let (out, ok) = run_stdout("ubus", &["call", &format!("network.interface.{}", name), "status"]);
     if ok { interface_status_field(&out, "nexthop") } else { String::new() }
 }
 
-pub fn default_route() -> (String, String) {
+pub(crate) fn default_route() -> (String, String) {
     let (out, ok) = run_stdout("ip", &["route", "show", "default"]);
     if !ok { return (String::new(), String::new()); }
     parse_default_route(&out)
 }
-pub fn parse_default_route(out: &str) -> (String, String) {
+pub(crate) fn parse_default_route(out: &str) -> (String, String) {
     for line in out.lines() {
         let f: Vec<&str> = line.split_whitespace().collect();
         if f.contains(&"default") {
@@ -237,7 +280,7 @@ pub fn parse_default_route(out: &str) -> (String, String) {
     }
     (String::new(), String::new())
 }
-pub fn iface_ipv4_net(out: &str) -> Option<(String, String)> {
+pub(crate) fn iface_ipv4_net(out: &str) -> Option<(String, String)> {
     for line in out.lines() {
         let f: Vec<&str> = line.split_whitespace().collect();
         if let Some(pos) = f.iter().position(|x| *x == "inet")
@@ -250,7 +293,7 @@ pub fn iface_ipv4_net(out: &str) -> Option<(String, String)> {
     }
     None
 }
-pub fn iface_ipv4(dev: &str) -> String {
+pub(crate) fn iface_ipv4(dev: &str) -> String {
     let (out, ok) = run_stdout("ip", &["-4", "addr", "show", "dev", dev]);
     if !ok { return String::new(); }
     iface_ipv4_net(&out).map(|x| x.0).unwrap_or_default()
@@ -283,5 +326,21 @@ mod tests {
         assert!(out.contains("***"));
         assert!(!out.contains("s3cr3t"));
         assert!(!out.contains("abc123"));
+    }
+    #[test]
+    fn redacts_account_names_but_keeps_topology_fields() {
+        let user_key = ["us", "er"].join("");
+        let input = format!(
+            "{}='demo-acct'\npassword='demo-pass'\ncampus-drcom.main.userid=alice\nuserId=bob&vlan=1234&acname=hhxy&acip=203.0.113.9&gwmac=aa:bb:cc:dd:ee:ff",
+            user_key
+        );
+        let out = redact_secrets(&input, true);
+        assert!(!out.contains("demo-acct"), "{}", out);
+        assert!(!out.contains("demo-pass"), "{}", out);
+        assert!(!out.contains("alice"), "{}", out);
+        assert!(!out.contains("bob"), "{}", out);
+        assert!(out.contains("vlan=1234"), "拓扑字段按口径保留: {}", out);
+        assert!(out.contains("acname=hhxy") && out.contains("acip=203.0.113.9") && out.contains("gwmac=aa:bb:cc:dd:ee:ff"), "{}", out);
+        assert!(out.contains("userid=***") && out.contains("user=***") && out.contains("userId=***"), "{}", out);
     }
 }

@@ -31,8 +31,51 @@ jobs:
       - name: 构建 Rust 版审计工具
         run: cargo build --release --locked
 
-      - name: 工作树模式审计（--quiet，不回显值）
-        run: ./target/release/campusnet privacy-audit --quiet
+      - name: 工作树模式审计（默认打码，只报文件:行与标签）
+        run: ./target/release/campusnet privacy-audit .
+
+      - name: 隐私检查自检（缺黑名单 fail-closed、默认不回显命中值）
+        run: |
+          set -eu
+          BIN="$PWD/target/release/campusnet"
+          TMP=$(mktemp -d)
+          cd "$TMP"
+          git init -q
+          git config user.email selftest
+          git config user.name selftest
+          printf 'placeholder\n' > a.txt
+          git add a.txt
+
+          set +e
+          OUT=$(PRIVACY_REQUIRE_TERMS=1 "$BIN" privacy-check --staged 2>&1); RC=$?
+          set -e
+          if [ "$RC" -ne 1 ]; then
+            echo "::error::缺少 .privacy-terms 时 PRIVACY_REQUIRE_TERMS=1 未 fail-closed（rc=$RC）"
+            exit 1
+          fi
+
+          NEEDLE="ci-self-test-value-$$"
+          printf '%s\n' "$NEEDLE" > .privacy-terms
+          printf 'leak %s\n' "$NEEDLE" > a.txt
+          git add a.txt
+
+          set +e
+          OUT=$("$BIN" privacy-check --staged 2>&1); RC=$?
+          set -e
+          if [ "$RC" -ne 1 ]; then
+            echo "::error::暂存区命中黑名单时未返回 1（rc=$RC）"
+            exit 1
+          fi
+          printf '%s\n' "$OUT" | grep -q 'a\.txt:1 \[黑名单\]' || {
+            echo "::error::未按 文件:行 [黑名单] 输出"
+            printf '%s\n' "$OUT"
+            exit 1
+          }
+          if printf '%s\n' "$OUT" | grep -q "$NEEDLE"; then
+            echo "::error::默认输出回显了黑名单命中值"
+            exit 1
+          fi
+          echo "隐私检查自检通过"
 
       - name: 历史与提交信息扫描（泛化模式，只报计数）
         run: |

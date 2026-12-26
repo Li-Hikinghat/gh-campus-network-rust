@@ -2,7 +2,7 @@ use std::fs;
 use std::path::Path;
 use crate::util::*;
 
-pub fn run(args: &[String]) -> i32 {
+pub(crate) fn run(args: &[String]) -> i32 {
     let bundle = env_or("BUNDLE", "/etc/ssl/certs/ca-certificates.crt");
     let certs_dir = env_or("CERTS_DIR", "/etc/ssl/certs");
     let pattern = args.first().cloned().unwrap_or_default();

@@ -5,16 +5,21 @@ use std::time::Duration;
 use crate::util::*;
 use crate::langate::{self, Gate};
 
-pub const HB_PATH: &str = "/tmp/guardian-gate.hb";
-pub const STATE_PATH: &str = "/tmp/guardian-gate.state";
-pub const LOCK_DIR: &str = "/tmp/guardian-gate.lock";
-pub const RESTORE_STAMP: &str = "/tmp/guardian-gate.restored";
-pub const FUNC_OUT: &str = "/tmp/guardian-gate.func";
+pub(crate) const HB_PATH: &str = "/tmp/guardian-gate.hb";
+pub(crate) const STATE_PATH: &str = "/tmp/guardian-gate.state";
+pub(crate) const LOCK_DIR: &str = "/tmp/guardian-gate.lock";
+pub(crate) const RESTORE_STAMP: &str = "/tmp/guardian-gate.restored";
+pub(crate) const FUNC_OUT: &str = "/tmp/guardian-gate.func";
+fn hb_path() -> String { env_or("GATE_HB", HB_PATH) }
+fn state_path() -> String { env_or("GATE_STATE", STATE_PATH) }
+fn lock_dir() -> String { env_or("GATE_LOCK", LOCK_DIR) }
+fn restore_stamp() -> String { env_or("GATE_RESTORE_STAMP", RESTORE_STAMP) }
+fn func_out() -> String { env_or("GATE_FUNC_OUT", FUNC_OUT) }
 
 #[derive(Clone)]
-pub struct Config { pub port: i32, pub interval: i32, pub func_every: i32, pub func_url: String, pub snap: String, pub func_enabled: bool }
+pub(crate) struct Config { pub port: i32, pub interval: i32, pub func_every: i32, pub func_url: String, pub snap: String, pub func_enabled: bool }
 impl Config {
-    pub fn load() -> Self {
+    pub(crate) fn load() -> Self {
         let envint = |name: &str, def: i32| env::var(name).ok().filter(|v| !v.is_empty()).map(|v| num(&v, def as i64) as i32).unwrap_or(def);
         let mut c = Config {
             port: envint("GUARDIAN_GATE_PORT", 1080), interval: envint("GUARDIAN_GATE_INTERVAL", 15),
@@ -29,11 +34,11 @@ impl Config {
     }
 }
 
-pub struct Disguise { pub cfg: Config, pub lg: Gate, pub v_proc: i32, pub v_pre: i32, pub v_out: i32, pub v_tp: i32, pub v_port: i32 }
-fn logf(msg: &str) { log_syslog("guardian-gate", msg); }
-fn beat() { let _ = write_file(HB_PATH, &format!("{}\n", now_unix())); }
+pub(crate) struct Disguise { pub cfg: Config, pub lg: Gate, pub v_proc: i32, pub v_pre: i32, pub v_out: i32, pub v_tp: i32, pub v_port: i32 }
+fn logf(level: &str, event: &str, msg: &str) { log_msg("guardian-gate", level, event, msg); }
+fn beat() { let _ = write_file(&hb_path(), &format!("{}\n", now_unix())); }
 
-pub fn listen_on_port(port: i32) -> bool {
+pub(crate) fn listen_on_port(port: i32) -> bool {
     let hex_port = format!("{:04X}", port);
     for path in ["/proc/net/tcp", "/proc/net/tcp6"] {
         let Ok(data) = fs::read_to_string(path) else { continue; };
@@ -57,8 +62,8 @@ pub fn listen_on_port(port: i32) -> bool {
 }
 
 impl Disguise {
-    pub fn new(cfg: Config) -> Self { Disguise { cfg, lg: Gate::default(), v_proc: 0, v_pre: 0, v_out: 0, v_tp: 0, v_port: 0 } }
-    pub fn verify(&mut self) -> bool {
+    pub(crate) fn new(cfg: Config) -> Self { Disguise { cfg, lg: Gate::default(), v_proc: 0, v_pre: 0, v_out: 0, v_tp: 0, v_port: 0 } }
+    pub(crate) fn verify(&mut self) -> bool {
         self.v_proc = if !pidof("ua3f").is_empty() { 1 } else { 0 };
         let m = langate::iptables(&["-t", "mangle", "-S"]).0;
         self.v_pre = 0; self.v_out = 0;
@@ -70,7 +75,7 @@ impl Disguise {
         self.v_port = if listen_on_port(self.cfg.port) { 1 } else { 0 };
         self.v_proc == 1 && self.v_pre == 1 && self.v_out == 1 && self.v_tp == 1 && self.v_port == 1
     }
-    pub fn why(&self) -> String {
+    pub(crate) fn why(&self) -> String {
         let mut r = String::new();
         if self.v_proc != 1 { r.push_str(" ua3f进程不在"); }
         if self.v_pre != 1 { r.push_str(" PREROUTING无UA3F跳转"); }
@@ -79,7 +84,7 @@ impl Disguise {
         if self.v_port != 1 { r.push_str(&format!(" {}端口未监听", self.cfg.port)); }
         if r.is_empty() { "全部通过（五条均成立）".into() } else { r.trim().to_string() }
     }
-    pub fn snapshot_take(&self) {
+    pub(crate) fn snapshot_take(&self) {
         let mut parts: Vec<String> = Vec::new();
         let (o1, _) = langate::iptables(&["-t", "mangle", "-S", "UA3F"]);
         if !o1.is_empty() { parts.push(o1.trim_end_matches('\n').to_string()); }
@@ -99,9 +104,9 @@ impl Disguise {
     fn restore_guard_ok() -> bool {
         let now = now_unix();
         let mut last = 0i64;
-        if let Ok(d) = read_trim(RESTORE_STAMP) { last = d.trim().parse::<i64>().unwrap_or(0); }
+        if let Ok(d) = read_trim(&restore_stamp()) { last = d.trim().parse::<i64>().unwrap_or(0); }
         if now - last < 60 { return false; }
-        let _ = write_file(RESTORE_STAMP, &format!("{}\n", now));
+        let _ = write_file(&restore_stamp(), &format!("{}\n", now));
         true
     }
     fn proc_age(pid: &str) -> Option<i64> {
@@ -161,14 +166,14 @@ impl Disguise {
     fn report_state(&self, gate: &str, reason: &str) {
         let content = format!("gate={} proc={} pre={} out={} tproxy={} port={} wan={}\n{}\n",
             gate, self.v_proc, self.v_pre, self.v_out, self.v_tp, self.v_port, langate::device("campus"), reason);
-        let _ = write_file(STATE_PATH, &content);
+        let _ = write_file(&state_path(), &content);
     }
-    pub fn evaluate(&mut self, do_func: bool) -> i32 {
+    pub(crate) fn evaluate(&mut self, do_func: bool) -> i32 {
         self.lg.lan();
         if !self.lg.check() && !self.lg.arm() {
             let _ = self.lg.revoke();
             self.report_state("error", "无法确认 LAN 阻断规则，请断开校园出口并检查防火墙");
-            logf(&reason_of());
+            logf("err", "gate.error", &reason_of());
             return 0;
         }
         if !self.lg.authorized() {
@@ -186,7 +191,7 @@ impl Disguise {
             let pids = pidof("ua3f"); let pid = pids.first().map(|s| s.as_str()).unwrap_or("");
             let pa = Self::proc_age(pid);
             if pa.map(|a| a >= 20).unwrap_or(true) && Self::restore_guard_ok() && self.snapshot_restore() {
-                logf(&format!("UA3F 的 mangle 链不见了（进程已运行 {}s）-> 已按 {} 重放恢复", pa.map(|a| a.to_string()).unwrap_or_else(|| "?".into()), self.cfg.snap));
+                logf("warn", "gate.mangle_restored", &format!("UA3F 的 mangle 链不见了（进程已运行 {}s）-> 已按 {} 重放恢复", pa.map(|a| a.to_string()).unwrap_or_else(|| "?".into()), self.cfg.snap));
                 self.verify();
             }
         }
@@ -213,19 +218,20 @@ impl Disguise {
         self.report_state("closed", &why);
         0
     }
-    pub fn run(&mut self) -> i32 {
-        if fs::create_dir(LOCK_DIR).is_err() {
+    pub(crate) fn run(&mut self) -> i32 {
+        let lock = lock_dir();
+        if fs::create_dir(&lock).is_err() {
             let mut op = 0i32;
-            if let Ok(d) = read_trim(&format!("{}/pid", LOCK_DIR)) { op = d.trim().parse().unwrap_or(0); }
+            if let Ok(d) = read_trim(&format!("{}/pid", lock)) { op = d.trim().parse().unwrap_or(0); }
             if op > 0 && op != std::process::id() as i32 && exists(&format!("/proc/{}", op)) {
-                logf(&format!("another instance (pid {}) is running, exit", op)); return 0;
+                logf("info", "gate.lock_skip", &format!("another instance (pid {}) is running, exit", op)); return 0;
             }
-            let _ = fs::remove_dir_all(LOCK_DIR); let _ = fs::create_dir(LOCK_DIR);
+            let _ = fs::remove_dir_all(&lock); let _ = fs::create_dir(&lock);
         }
-        let _ = write_file(&format!("{}/pid", LOCK_DIR), &format!("{}\n", std::process::id()));
+        let _ = write_file(&format!("{}/pid", lock), &format!("{}\n", std::process::id()));
         let mut prev = String::new();
         let mut last_func = 0i64;
-        logf(&format!("started: lan={} port={} interval={}s (fail-closed)", langate::device("lan"), self.cfg.port, self.cfg.interval));
+        logf("notice", "gate.started", &format!("started: lan={} port={} interval={}s (fail-closed)", langate::device("lan"), self.cfg.port, self.cfg.interval));
         loop {
             beat();
             let now = now_unix();
@@ -235,8 +241,8 @@ impl Disguise {
             let rs = if r == 1 { "1" } else { "0" };
             if rs != prev {
                 let why = reason_of();
-                if r == 1 { logf(&format!("GATE OPEN：校园口在线，处理许可有效 -> {}", why)); }
-                else { logf(&format!("GATE CLOSED：{}", why)); logf(&format!("  认证与探测走 OUTPUT，不受影响；每 {}s 重证一次，恢复后自动开闸", self.cfg.interval)); }
+                if r == 1 { logf("notice", "gate.open", &format!("GATE OPEN：校园口在线，处理许可有效 -> {}", why)); }
+                else { logf("warn", "gate.closed", &format!("GATE CLOSED：{}（认证与探测走 OUTPUT，不受影响；每 {}s 重证一次，恢复后自动开闸）", why, self.cfg.interval)); }
                 prev = rs.to_string();
             }
             let mut iv = self.cfg.interval;
@@ -247,7 +253,7 @@ impl Disguise {
             thread::sleep(Duration::from_secs(iv.max(0) as u64));
         }
     }
-    pub fn status(&mut self) -> String {
+    pub(crate) fn status(&mut self) -> String {
         self.lg.lan();
         self.verify();
         let rules = if self.lg.check() { "ok" } else { "missing" };
@@ -258,46 +264,51 @@ impl Disguise {
     }
 }
 
-pub fn reason_of() -> String {
-    fs::read_to_string(STATE_PATH).ok().and_then(|d| d.lines().nth(1).map(|s| s.to_string())).unwrap_or_default()
+pub(crate) fn reason_of() -> String {
+    fs::read_to_string(state_path()).ok().and_then(|d| d.lines().nth(1).map(|s| s.to_string())).unwrap_or_default()
 }
 
-pub fn func_check(cfg: &Config) -> i32 {
+pub(crate) fn func_check(cfg: &Config) -> i32 {
     let (out, ok) = {
         let r = std::process::Command::new("curl").args(["-q", "-4", "-s", "-m", "8", "-i", &cfg.func_url]).output();
         match r { Ok(o) => (String::from_utf8_lossy(&o.stdout).into_owned(), o.status.success()), Err(_) => (String::new(), false) }
     };
-    if !ok && out.is_empty() { let _ = fs::remove_file(FUNC_OUT); return 2; }
+    let out_file = func_out();
+    if !ok && out.is_empty() { let _ = fs::remove_file(&out_file); return 2; }
     let (head, body) = match out.find("\r\n\r\n") { Some(i) => (&out[..i], &out[i+4..]), None => match out.find("\n\n") { Some(i) => (&out[..i], &out[i+2..]), None => (&out[..], "") } };
     let status: i32 = head.lines().next().and_then(|l| l.split_whitespace().nth(1)).and_then(|s| s.parse().ok()).unwrap_or(0);
-    if body.is_empty() { let _ = fs::remove_file(FUNC_OUT); return 2; }
-    let _ = fs::write(FUNC_OUT, body.as_bytes());
+    if body.is_empty() { let _ = fs::remove_file(&out_file); return 2; }
+    let _ = fs::write(&out_file, body.as_bytes());
     if status != 204 { return 2; }
     let low = body.to_lowercase();
     if low.contains("ua3f") || low.contains("fff") { 0 } else { 1 }
 }
 
-pub fn arm() -> bool {
+pub(crate) fn arm() -> bool {
     let mut g = Disguise::new(Config::load());
     g.lg.lan();
     let ok = g.lg.arm();
     if ok { g.verify(); g.report_state("closed", "认证待重新确认，已重建阻断规则"); }
     else {
         g.report_state("error", "无法确认 LAN 阻断规则");
-        logf("无法确认 LAN 阻断规则，停止使用校园出口并检查防火墙依赖");
+        logf("err", "gate.error", "无法确认 LAN 阻断规则，停止使用校园出口并检查防火墙依赖");
     }
     ok
 }
-pub fn arm_dsh(_args: &[String]) -> i32 { if arm() { 0 } else { 1 } }
+pub(crate) fn arm_dsh(_args: &[String]) -> i32 { if arm() { 0 } else { 1 } }
 
-pub fn run(args: &[String]) -> i32 {
+pub(crate) fn run(args: &[String]) -> i32 {
     let mut d = Disguise::new(Config::load());
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        println!("usage: net-guardian.sh gate [run|arm|check|status]");
+        return 0;
+    }
     match args.first().map(|s| s.as_str()) {
         Some("arm") => { if arm() { 0 } else { 1 } }
         Some("check") => { let mut lg = Gate::default(); lg.lan(); if lg.lan() && lg.check() { 0 } else { 1 } }
         Some("status") => { print!("{}", d.status()); 0 }
         Some("run") | Some("") | None => d.run(),
-        _ => { eprintln!("usage: net-guardian.sh gate [run|arm|check|status]"); 1 }
+        _ => { eprintln!("usage: net-guardian.sh gate [run|arm|check|status]"); 64 }
     }
 }
 

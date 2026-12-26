@@ -18,9 +18,9 @@ const LARGE_BATCH_MIN: i64 = 4;
 const LARGE_BATCH_MAX: i64 = 6;
 const LARGE_BATCH_FALLBACK: i64 = 4;
 
-pub struct Cfg {
+pub(crate) struct Cfg {
     pub conf: String, pub hosts: String, pub state: String, pub pool: String, pub run: String, pub status: String,
-    pub log: String, pub lock: String, pub dry: bool, pub require_net: bool, pub no_reload: bool,
+    pub log: String, pub log_max_bytes: i64, pub lock: String, pub dry: bool, pub require_net: bool, pub no_reload: bool,
     pub night_quiet: String, pub probe_timeout: i64, pub measure_timeout: i64, pub measure_bytes: i64,
     pub lat_fast: f64, pub lat_slow: f64, pub spd_fast: f64, pub spd_slow: f64, pub w_lat: f64, pub w_spd: f64,
     pub pool_min: usize, pub pool_max: usize, pub iv_init: i64,
@@ -28,13 +28,24 @@ pub struct Cfg {
     pub net_life: String,
     pub probe_batch: i64, pub cooldown_min: i64, pub cooldown_max: i64,
 }
+
+/// edge-dns.sh 读取的全部环境变量名（CI 校验 scripts/edge-dns.env.example 与它集合一致）。
+pub(crate) const EDNS_KEYS: &[&str] = &[
+    "EDNS_CONF", "EDNS_HOSTS", "EDNS_STATE", "EDNS_POOL", "EDNS_RUN", "EDNS_STATUS", "EDNS_LOG", "EDNS_LOCK",
+    "EDNS_LOG_MAX_BYTES", "EDNS_DRY", "EDNS_REQUIRE_NET", "EDNS_NO_RELOAD", "EDNS_NIGHT_QUIET",
+    "EDNS_PROBE_TIMEOUT", "EDNS_MEASURE_TIMEOUT", "EDNS_MEASURE_BYTES", "EDNS_LAT_FAST", "EDNS_LAT_SLOW",
+    "EDNS_SPD_FAST", "EDNS_SPD_SLOW", "EDNS_W_LAT", "EDNS_W_SPD", "EDNS_POOL_MIN", "EDNS_POOL_MAX",
+    "EDNS_IV_INIT", "EDNS_DOH", "EDNS_DOH_ALIYUN", "EDNS_MULTI_A_MAX_AGE", "EDNS_PROBE_BATCH",
+    "EDNS_PROBE_COOLDOWN_MIN", "EDNS_PROBE_COOLDOWN_MAX",
+];
 impl Cfg {
-    pub fn load() -> Self {
+    pub(crate) fn load() -> Self {
         let mut c = Cfg {
             conf: ev("EDNS_CONF", "/etc/edge-dns.conf"), hosts: ev("EDNS_HOSTS", "/etc/edge-dns.hosts"),
             state: ev("EDNS_STATE", "/etc/edge-dns.state"), pool: ev("EDNS_POOL", "/etc/edge-dns.pool"),
             run: ev("EDNS_RUN", "/tmp/edge-dns"), status: ev("EDNS_STATUS", "/tmp/edge-dns.status"),
-            log: ev("EDNS_LOG", "/tmp/edge-dns.log"), lock: ev("EDNS_LOCK", "/tmp/edge-dns.lock"),
+            log: ev("EDNS_LOG", "/tmp/edge-dns.log"), log_max_bytes: evi("EDNS_LOG_MAX_BYTES", 262144).max(0),
+            lock: ev("EDNS_LOCK", "/tmp/edge-dns.lock"),
             dry: ev("EDNS_DRY", "0") == "1", require_net: ev("EDNS_REQUIRE_NET", "1") != "0",
             no_reload: { let v = ev("EDNS_NO_RELOAD", "0") != "0"; v || ev("EDNS_DRY", "0") == "1" },
             night_quiet: ev("EDNS_NIGHT_QUIET", ""), probe_timeout: evi("EDNS_PROBE_TIMEOUT", 8),
@@ -64,10 +75,27 @@ impl Cfg {
         c.net_life = format!("{}/netstate", c.run);
         c
     }
-    fn log(&self, msg: &str) {
-        let line = format!("[{}] {}\n", local_time("%Y-%m-%d %H:%M:%S"), msg);
+    /// 文件日志：`时间 级别 event=事件 ts=epoch 正文`；超过 log_max_bytes 滚动为 .1，最多两份。
+    fn log_at(&self, level: &str, event: &str, msg: &str) {
+        if self.log_max_bytes > 0
+            && fs::metadata(&self.log).map(|m| m.len() >= self.log_max_bytes as u64).unwrap_or(false) {
+                let old = format!("{}.1", self.log);
+                let _ = fs::remove_file(&old);
+                let _ = fs::rename(&self.log, &old);
+            }
+        let line = format!("{} {} event={} ts={} {}\n", local_time("%Y-%m-%d %H:%M:%S"), level, event, now_unix(), msg);
         let _ = fs::OpenOptions::new().create(true).append(true).open(&self.log).and_then(|mut f| std::io::Write::write_all(&mut f, line.as_bytes()));
-        if self.dry { println!("[DRY] {}", msg); }
+    }
+    fn gate(&self, key: &str, interval: i64) -> bool {
+        log_gate(&format!("{}/.loggate.{}", self.run, key), "1", interval)
+    }
+    fn unknown_env_warn(&self) {
+        let mut unknown: Vec<String> = env::vars().map(|(k, _)| k)
+            .filter(|k| k.starts_with("EDNS_") && !EDNS_KEYS.contains(&k.as_str())).collect();
+        unknown.sort();
+        if !unknown.is_empty() && self.gate("unknown_env", 3600) {
+            self.log_at("warn", "edge.unknown_env", &format!("unknown EDNS_* env ignored: {}", unknown.join(", ")));
+        }
     }
     fn say(&self, msg: &str) { if self.dry { println!("[DRY] {}", msg); } }
 }
@@ -76,7 +104,7 @@ impl Cfg {
     fn load_default_for_test() -> Self {
         Self {
             conf: String::new(), hosts: String::new(), state: String::new(), pool: String::new(),
-            run: String::new(), status: String::new(), log: String::new(), lock: String::new(),
+            run: String::new(), status: String::new(), log: String::new(), log_max_bytes: 262144, lock: String::new(),
             dry: true, require_net: false, no_reload: true, night_quiet: String::new(),
             probe_timeout: 8, measure_timeout: 12, measure_bytes: 16384,
             lat_fast: 80.0, lat_slow: 1200.0, spd_fast: 800.0, spd_slow: 8.0,
@@ -90,24 +118,42 @@ fn local_time(fmt: &str) -> String { run_stdout("date", &[&format!("+{}", fmt)])
 
 #[derive(Clone)]
 struct Rule { host: String, url: String, cands: Vec<String>, measure_url: String }
-fn read_rules(cfg: &Cfg) -> Vec<Rule> {
-    let Ok(data) = fs::read_to_string(&cfg.conf) else { return Vec::new(); };
+/// 解析 edge-dns.conf，同时返回带行号的错误列表（供 --check-config 与运行期告警使用）。
+fn parse_rules(cfg: &Cfg) -> (Vec<Rule>, Vec<String>) {
+    let Ok(data) = fs::read_to_string(&cfg.conf) else { return (Vec::new(), Vec::new()); };
     let mut out = Vec::new();
-    for line in data.lines() {
+    let mut errs: Vec<String> = Vec::new();
+    for (idx, line) in data.lines().enumerate() {
+        let lineno = idx + 1;
         let l = line.trim();
         if l.is_empty() || l.starts_with('#') { continue; }
         let f: Vec<&str> = l.split('|').map(|x| x.trim()).collect();
-        if f.len() < 3 || f[0].is_empty() || f[1].is_empty() || f[2].is_empty() { continue; }
-        if !f[0].bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_' || b == b'-') { continue; }
+        if f.len() < 3 || f[0].is_empty() || f[1].is_empty() || f[2].is_empty() {
+            errs.push(format!("{}:{} 需要 域名|探测URL|候选IP（候选 IP 不能为空）", cfg.conf, lineno));
+            continue;
+        }
+        if !f[0].bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_' || b == b'-') {
+            errs.push(format!("{}:{} 非法域名: {}", cfg.conf, lineno, f[0]));
+            continue;
+        }
         let mut cands = Vec::new();
+        let mut bad_ips: Vec<&str> = Vec::new();
         for ip in f[2].split_whitespace() {
-            if ip.split('.').count() == 4 && ip.split('.').all(|p| p.parse::<u16>().map(|x| x <= 255).unwrap_or(false)) && !cands.contains(&ip.to_string()) { cands.push(ip.to_string()); }
+            let valid = ip.split('.').count() == 4 && ip.split('.').all(|p| p.parse::<u16>().map(|x| x <= 255).unwrap_or(false));
+            if valid {
+                if !cands.contains(&ip.to_string()) { cands.push(ip.to_string()); }
+            } else {
+                bad_ips.push(ip);
+            }
+        }
+        if !bad_ips.is_empty() {
+            errs.push(format!("{}:{} 非法候选 IP: {}", cfg.conf, lineno, bad_ips.join(" ")));
         }
         if cands.is_empty() { continue; }
         let measure = if f.len() > 3 && !f[3].is_empty() { f[3].to_string() } else { f[1].to_string() };
         out.push(Rule { host: f[0].into(), url: f[1].into(), cands, measure_url: measure });
     }
-    out
+    (out, errs)
 }
 fn state_map(cfg: &Cfg) -> Vec<(String, String)> {
     fs::read_to_string(&cfg.state).unwrap_or_default().lines().filter_map(|l| { let f: Vec<&str> = l.split_whitespace().collect(); if f.len() >= 2 { Some((f[0].to_string(), f[1].to_string())) } else { None } }).collect()
@@ -283,17 +329,41 @@ struct StatusRow<'a> {
     host: &'a str,
     state: &'a str,
     ip: &'a str,
-    fail_count: i64,
-    changed_count: i64,
+    fail_rounds: i64,
+    probed: i64,
     score: i64,
     interval: i64,
     pool_count: usize,
+    switches: i64,
     timestamp: i64,
 }
 
+/// 状态行契约（见 reference/interfaces.md）：前 12 个字段顺序固定，新增字段只追加。
+/// st 只写 pinned/failing/unpinned/silent/offline；iv/ch/cv 为兼容保留字段（Rust 版 iv 固定 EDNS_IV_INIT，ch 恒 neutral，cv 恒 0）。
 fn status_line(row: &StatusRow) -> String {
-    format!("{{\"h\":\"{}\",\"st\":\"{}\",\"ip\":\"{}\",\"n\":{},\"c\":{},\"sc\":{},\"iv\":{},\"po\":{},\"v\":1,\"ts\":{},\"ch\":\"neutral\",\"cv\":0}}",
-        row.host, row.state, row.ip, row.fail_count, row.changed_count, row.score, row.interval, row.pool_count, row.timestamp)
+    format!("{{\"h\":\"{}\",\"st\":\"{}\",\"ip\":\"{}\",\"n\":{},\"c\":{},\"sc\":{},\"iv\":{},\"po\":{},\"v\":{},\"ts\":{},\"ch\":\"neutral\",\"cv\":0}}",
+        row.host, row.state, row.ip, row.fail_rounds, row.probed, row.score, row.interval, row.pool_count, row.switches, row.timestamp)
+}
+fn switch_times(cfg: &Cfg, host: &str, now: i64) -> Vec<i64> {
+    fs::read_to_string(format!("{}/switch/{}", cfg.run, host)).unwrap_or_default()
+        .lines().filter_map(|l| l.trim().parse::<i64>().ok()).filter(|t| *t > now - 3600 && *t <= now + 60).collect()
+}
+fn record_switch(cfg: &Cfg, host: &str, changed: bool, now: i64) -> i64 {
+    let mut times = switch_times(cfg, host, now);
+    if !changed { return times.len() as i64; }
+    times.push(now);
+    let _ = fs::create_dir_all(format!("{}/switch", cfg.run));
+    let mut s = String::new();
+    for t in &times { s.push_str(&format!("{}\n", t)); }
+    let _ = write_atomic(&format!("{}/switch/{}", cfg.run, host), &s, 0o644);
+    times.len() as i64
+}
+fn fail_rounds_update(cfg: &Cfg, host: &str, failed: bool) -> i64 {
+    let path = format!("{}/failrounds/{}", cfg.run, host);
+    if !failed { let _ = fs::remove_file(&path); return 0; }
+    let n = read_trim(&path).ok().and_then(|s| s.parse::<i64>().ok()).unwrap_or(0) + 1;
+    let _ = write_file(&path, &format!("{}\n", n));
+    n
 }
 fn silent_all(cfg: &Cfg, rules: &[Rule], st_word: &str) {
     if cfg.dry { return; }
@@ -302,7 +372,8 @@ fn silent_all(cfg: &Cfg, rules: &[Rule], st_word: &str) {
     for r in rules {
         let ip = state.iter().find(|(h, _)| h == &r.host).map(|(_, i)| i.clone()).unwrap_or_default();
         let po = pools.iter().find(|(h, _)| h == &r.host).map(|(_, p)| p.len()).unwrap_or(0);
-        buf.push_str(&status_line(&StatusRow { host: &r.host, state: st_word, ip: &ip, fail_count: 0, changed_count: 0, score: 0, interval: cfg.iv_init, pool_count: po, timestamp: now })); buf.push('\n'); count += 1;
+        let sw = switch_times(cfg, &r.host, now).len() as i64;
+        buf.push_str(&status_line(&StatusRow { host: &r.host, state: st_word, ip: &ip, fail_rounds: 0, probed: 0, score: 0, interval: cfg.iv_init, pool_count: po, switches: sw, timestamp: now })); buf.push('\n'); count += 1;
     }
     if count > 0 { let _ = write_atomic(&cfg.status, &buf, 0o644); }
 }
@@ -446,7 +517,76 @@ fn probe_sweep(cfg: &Cfg, r: &Rule, rest: &[String], pool_size: usize, records: 
     results
 }
 
-pub fn main_entry() -> i32 {
+fn check_range(e: &mut Vec<String>, name: &str, v: i64, lo: i64, hi: i64) {
+    if v < lo || v > hi { e.push(format!("{}={} 超出范围 {}-{}", name, v, lo, hi)); }
+}
+fn cfg_errors(cfg: &Cfg) -> Vec<String> {
+    let mut e: Vec<String> = Vec::new();
+    check_range(&mut e, "EDNS_PROBE_TIMEOUT", cfg.probe_timeout, 1, 120);
+    check_range(&mut e, "EDNS_MEASURE_TIMEOUT", cfg.measure_timeout, 1, 120);
+    check_range(&mut e, "EDNS_MEASURE_BYTES", cfg.measure_bytes, 512, 1_048_576);
+    check_range(&mut e, "EDNS_POOL_MIN", cfg.pool_min as i64, 1, 64);
+    check_range(&mut e, "EDNS_POOL_MAX", cfg.pool_max as i64, 1, 256);
+    if cfg.pool_min > cfg.pool_max { e.push(format!("EDNS_POOL_MIN({}) > EDNS_POOL_MAX({})", cfg.pool_min, cfg.pool_max)); }
+    check_range(&mut e, "EDNS_IV_INIT", cfg.iv_init, 10, 3600);
+    check_range(&mut e, "EDNS_MULTI_A_MAX_AGE", cfg.multi_a_max_age, 0, 86400);
+    check_range(&mut e, "EDNS_PROBE_BATCH", cfg.probe_batch, 1, 256);
+    check_range(&mut e, "EDNS_PROBE_COOLDOWN_MIN", cfg.cooldown_min, 0, 120);
+    check_range(&mut e, "EDNS_PROBE_COOLDOWN_MAX", cfg.cooldown_max, 0, 120);
+    if cfg.cooldown_min > cfg.cooldown_max { e.push(format!("EDNS_PROBE_COOLDOWN_MIN({}) > EDNS_PROBE_COOLDOWN_MAX({})", cfg.cooldown_min, cfg.cooldown_max)); }
+    check_range(&mut e, "EDNS_LOG_MAX_BYTES", cfg.log_max_bytes, 0, 16_777_216);
+    if cfg.lat_fast < 0.0 || cfg.lat_slow <= cfg.lat_fast { e.push(format!("EDNS_LAT_FAST({}) 必须 >=0 且小于 EDNS_LAT_SLOW({})", cfg.lat_fast, cfg.lat_slow)); }
+    if cfg.spd_slow < 0.0 || cfg.spd_fast <= cfg.spd_slow { e.push(format!("EDNS_SPD_SLOW({}) 必须 >=0 且小于 EDNS_SPD_FAST({})", cfg.spd_slow, cfg.spd_fast)); }
+    if cfg.w_lat < 0.0 || cfg.w_spd < 0.0 || cfg.w_lat + cfg.w_spd == 0.0 { e.push(format!("EDNS_W_LAT({})/EDNS_W_SPD({}) 非法", cfg.w_lat, cfg.w_spd)); }
+    if !cfg.night_quiet.is_empty() {
+        let ok = cfg.night_quiet.split_once('-').map(|(a, b)| {
+            a.len() == 2 && b.len() == 2 && a.bytes().all(|c| c.is_ascii_digit()) && b.bytes().all(|c| c.is_ascii_digit())
+                && num(a, -1) <= 23 && num(b, -1) <= 23
+        }).unwrap_or(false);
+        if !ok { e.push(format!("EDNS_NIGHT_QUIET={:?} 格式应为 HH-HH（00-23）", cfg.night_quiet)); }
+    }
+    e
+}
+fn check_config(cfg: &Cfg) -> i32 {
+    println!("edge-dns check-config");
+    println!("  conf={} hosts={} state={} pool={} status={}", cfg.conf, cfg.hosts, cfg.state, cfg.pool, cfg.status);
+    println!("  run={} log={} (log_max_bytes={}) lock={}", cfg.run, cfg.log, cfg.log_max_bytes, cfg.lock);
+    println!("  probe_timeout={} measure_timeout={} measure_bytes={}", cfg.probe_timeout, cfg.measure_timeout, cfg.measure_bytes);
+    println!("  pool_min={} pool_max={} iv_init={} multi_a_max_age={}", cfg.pool_min, cfg.pool_max, cfg.iv_init, cfg.multi_a_max_age);
+    println!("  probe_batch={} cooldown={}-{}", cfg.probe_batch, cfg.cooldown_min, cfg.cooldown_max);
+    println!("  lat_fast={} lat_slow={} spd_fast={} spd_slow={} w_lat={} w_spd={}", cfg.lat_fast, cfg.lat_slow, cfg.spd_fast, cfg.spd_slow, cfg.w_lat, cfg.w_spd);
+    println!("  night_quiet={:?} require_net={} optimize 不适用（Rust 版无评分优化开关）", cfg.night_quiet, cfg.require_net);
+    let mut errs = cfg_errors(cfg);
+    if !exists(&cfg.conf) {
+        errs.push(format!("missing {}", cfg.conf));
+    } else {
+        errs.extend(parse_rules(cfg).1);
+    }
+    if errs.is_empty() {
+        println!("  result=OK");
+        0
+    } else {
+        for e in errs { println!("  FAIL {}", e); }
+        println!("  result=FAIL ERRORS={}", if exists(&cfg.conf) { cfg_errors(cfg).len() + parse_rules(cfg).1.len() } else { 1 });
+        1
+    }
+}
+fn print_help() {
+    println!("usage: campusnet edge-dns [--check-config|--version|-h|--help]");
+    println!("  无参数          跑一轮探测与维护（cron 每分钟）");
+    println!("  --check-config  只读校验环境变量与 conf 行格式，打印生效参数；有错退出 1");
+    println!("  --version       打印版本");
+    println!("  -h, --help      打印本帮助");
+}
+pub(crate) fn main_entry(args: &[String]) -> i32 {
+    if let Some(a) = args.first().map(|s| s.as_str()) {
+        match a {
+            "--version" => { println!("campusnet v{}", env!("CARGO_PKG_VERSION")); return 0; }
+            "-h" | "--help" => { print_help(); return 0; }
+            "--check-config" => { return check_config(&Cfg::load()); }
+            _ => { eprintln!("unknown edge-dns argument: {}", a); print_help(); return 64; }
+        }
+    }
     let cfg = Cfg::load();
     let _ = fs::create_dir_all(&cfg.run);
     // 锁
@@ -463,8 +603,15 @@ pub fn main_entry() -> i32 {
 }
 fn round(cfg: &Cfg) -> i32 {
     if cfg.dry { cfg.say("dry round"); }
-    if !exists(&cfg.conf) { cfg.log(&format!("missing {}", cfg.conf)); return 1; }
-    let rules = read_rules(cfg);
+    if !exists(&cfg.conf) {
+        if cfg.gate("missing_conf", 3600) { cfg.log_at("err", "edge.missing_conf", &format!("missing {}", cfg.conf)); }
+        return 1;
+    }
+    cfg.unknown_env_warn();
+    let (rules, rule_errs) = parse_rules(cfg);
+    if !rule_errs.is_empty() && cfg.gate("bad_conf", 3600) {
+        for e in rule_errs.iter().take(20) { cfg.log_at("warn", "edge.bad_conf_line", e); }
+    }
     if !cfg.night_quiet.is_empty() {
         let hour = local_time("%H").parse::<i32>().unwrap_or(-1);
         let (qs, qe) = parse_quiet(&cfg.night_quiet);
@@ -474,10 +621,11 @@ fn round(cfg: &Cfg) -> i32 {
         let st = crate::netstate::state(-1).state;
         if st != "online" {
             let life = read_trim(&cfg.net_life).unwrap_or_default();
-            if life.trim() != st { cfg.log(&format!("skip round: network {}; retry next cycle", st)); let _ = fs::create_dir_all(&cfg.run); let _ = write_file(&cfg.net_life, &format!("{}\n", st)); }
+            if life.trim() != st && cfg.gate("offline", 3600) { cfg.log_at("info", "edge.offline", &format!("skip round: network {}; retry next cycle", st)); }
+            let _ = fs::create_dir_all(&cfg.run); let _ = write_file(&cfg.net_life, &format!("{}\n", st));
             silent_all(cfg, &rules, "offline"); return 0;
         }
-        if exists(&cfg.net_life) { let _ = fs::remove_file(&cfg.net_life); cfg.log("resume: network online again, probing"); }
+        if exists(&cfg.net_life) { let _ = fs::remove_file(&cfg.net_life); cfg.log_at("notice", "edge.resume", "resume: network online again, probing"); }
     }
     if rules.is_empty() { let _ = write_atomic(&cfg.status, "", 0o644); return 0; }
     let mut state = state_map(cfg); let mut pools = pool_map(cfg);
@@ -491,7 +639,11 @@ fn round(cfg: &Cfg) -> i32 {
             for ip in &r.cands { if !pool.contains(ip) { pool.push(ip.clone()); } }
             if pool.len() > cfg.pool_max.min(r.cands.len()) { pool.truncate(cfg.pool_max); }
         }
-        if pool.is_empty() { status.push_str(&status_line(&StatusRow { host: &r.host, state: "dead", ip: "", fail_count: 0, changed_count: 0, score: 0, interval: cfg.iv_init, pool_count: 0, timestamp: now })); status.push('\n'); continue; }
+        if pool.is_empty() {
+            let sw = switch_times(cfg, &r.host, now).len() as i64;
+            let _ = fail_rounds_update(cfg, &r.host, false);
+            status.push_str(&status_line(&StatusRow { host: &r.host, state: "unpinned", ip: "", fail_rounds: 0, probed: 0, score: 0, interval: cfg.iv_init, pool_count: 0, switches: sw, timestamp: now })); status.push('\n'); continue;
+        }
         let mut best: Option<(i64, String, i64, i64)> = None; // score lat sc
         let mut reachable = 0i64; let mut fail = 0i64;
 
@@ -546,8 +698,9 @@ fn round(cfg: &Cfg) -> i32 {
         }
 
         // 若有种子外的 DoH 候选且当前全挂或池太小，尝试补池
+        let mut doh_probed = 0i64;
+        let mut extra: Vec<String> = Vec::new();
         if best.is_none() || pool.len() < cfg.pool_min {
-            let mut extra: Vec<String> = Vec::new();
             for src in [&cfg.doh, &cfg.doh_aliyun] {
                 for ip in doh_query(src, &r.host) { if !pool.contains(&ip) && !extra.contains(&ip) { extra.push(ip); } }
                 if extra.len() >= 4 && pool.len() + extra.len() >= cfg.pool_min && best.is_some() { break; }
@@ -561,6 +714,7 @@ fn round(cfg: &Cfg) -> i32 {
                         cad.before_probe(ip, cfg)
                     };
                     thread::sleep(cool);
+                    doh_probed += 1;
                     let first = probe_ip(r, ip, cfg.probe_timeout, has_timeout);
                     let confirmed = match first {
                         Some(lat) => probe_ip(r, ip, cfg.probe_timeout, has_timeout).is_some().then_some(lat),
@@ -593,18 +747,22 @@ fn round(cfg: &Cfg) -> i32 {
             }
         }
         pools.retain(|(h, _)| h != &r.host); pools.push((r.host.clone(), pool.clone()));
+        let probed = outcomes.len() as i64 + doh_probed;
         if let Some((sc, ip, _lat, _)) = best {
             let prev = state.iter().find(|(h, _)| h == &r.host).map(|(_, i)| i.clone());
             let changed = prev.as_deref() != Some(ip.as_str());
             if let Some(p) = state.iter_mut().find(|(h, _)| h == &r.host) { p.1 = ip.clone(); } else { state.push((r.host.clone(), ip.clone())); }
-            let st = if changed { "switched" } else { "ok" };
-            cfg.say(&format!("status {} {} {} sc={} po={}", r.host, st, ip, sc, pool.len()));
-            status.push_str(&status_line(&StatusRow { host: &r.host, state: st, ip: &ip, fail_count: fail, changed_count: if changed { 1 } else { 0 }, score: sc, interval: cfg.iv_init, pool_count: pool.len(), timestamp: now })); status.push('\n');
-            if changed { cfg.log(&format!("pin {} -> {} ({} reachable, {} failed)", r.host, ip, reachable, fail)); }
+            let switches = record_switch(cfg, &r.host, changed, now);
+            let _ = fail_rounds_update(cfg, &r.host, false);
+            cfg.say(&format!("status {} pinned {} sc={} po={}", r.host, ip, sc, pool.len()));
+            status.push_str(&status_line(&StatusRow { host: &r.host, state: "pinned", ip: &ip, fail_rounds: 0, probed, score: sc, interval: cfg.iv_init, pool_count: pool.len(), switches, timestamp: now })); status.push('\n');
+            if changed { cfg.log_at("notice", "edge.pinned", &format!("pinned {} -> {} ({} reachable, {} failed)", r.host, ip, reachable, fail)); }
         } else {
-            cfg.say(&format!("status {} dead ip= po={}", r.host, pool.len()));
-            status.push_str(&status_line(&StatusRow { host: &r.host, state: "dead", ip: "", fail_count: fail, changed_count: 0, score: 0, interval: cfg.iv_init, pool_count: pool.len(), timestamp: now })); status.push('\n');
-            cfg.log(&format!("all candidates unreachable for {} ({} failed)", r.host, fail));
+            let switches = record_switch(cfg, &r.host, false, now);
+            let n = fail_rounds_update(cfg, &r.host, true);
+            cfg.say(&format!("status {} failing ip= po={}", r.host, pool.len()));
+            status.push_str(&status_line(&StatusRow { host: &r.host, state: "failing", ip: "", fail_rounds: n, probed, score: 0, interval: cfg.iv_init, pool_count: pool.len(), switches, timestamp: now })); status.push('\n');
+            cfg.log_at("warn", "edge.all_fail", &format!("ALL-FAIL {} ({} failed, fail_rounds={})", r.host, fail, n));
         }
     }
     save_state(cfg, &state); save_pool(cfg, &pools);
@@ -681,5 +839,49 @@ mod tests {
                 assert!(size >= LARGE_BATCH_MIN as usize && size <= LARGE_BATCH_MAX as usize);
             }
         }
+    }
+
+    #[test]
+    fn status_line_contract_matches_assets_words() {
+        let pinned = status_line(&StatusRow { host: "example.com", state: "pinned", ip: "192.0.2.1", fail_rounds: 0, probed: 3, score: 91, interval: 120, pool_count: 5, switches: 2, timestamp: 1700000000 });
+        assert_eq!(pinned, "{\"h\":\"example.com\",\"st\":\"pinned\",\"ip\":\"192.0.2.1\",\"n\":0,\"c\":3,\"sc\":91,\"iv\":120,\"po\":5,\"v\":2,\"ts\":1700000000,\"ch\":\"neutral\",\"cv\":0}");
+        let failing = status_line(&StatusRow { host: "a.example", state: "failing", ip: "", fail_rounds: 2, probed: 4, score: 0, interval: 120, pool_count: 4, switches: 0, timestamp: 1 });
+        assert!(failing.contains("\"st\":\"failing\"") && failing.contains("\"c\":4") && failing.contains("\"v\":0"));
+        let unpinned = status_line(&StatusRow { host: "b.example", state: "unpinned", ip: "", fail_rounds: 0, probed: 0, score: 0, interval: 120, pool_count: 0, switches: 0, timestamp: 1 });
+        assert!(unpinned.contains("\"st\":\"unpinned\""));
+        for bad in ["ok", "switched", "dead"] {
+            let row = status_line(&StatusRow { host: "c.example", state: bad, ip: "", fail_rounds: 0, probed: 0, score: 0, interval: 120, pool_count: 0, switches: 0, timestamp: 1 });
+            let _ = row; // 生产路径只传 pinned/failing/unpinned/silent/offline；此处仅记录旧词不再使用
+        }
+        let src = fs::read_to_string(file!()).unwrap_or_default();
+        assert!(src.contains("state: \"pinned\"") && src.contains("state: \"failing\"") && src.contains("state: \"unpinned\""));
+        assert!(src.contains("silent_all(cfg, &rules, \"silent\")") && src.contains("silent_all(cfg, &rules, \"offline\")"));
+    }
+
+    #[test]
+    fn switch_count_tracks_last_hour_only() {
+        let dir = std::env::temp_dir().join(format!("edge-dns-switch-{}-{}", std::process::id(), now_unix()));
+        let _ = fs::create_dir_all(&dir);
+        let cfg = Cfg { run: dir.to_string_lossy().to_string(), ..Cfg::load_default_for_test() };
+        let now = 1_700_000_000;
+        assert_eq!(record_switch(&cfg, "example.com", true, now - 4000), 1);
+        assert_eq!(record_switch(&cfg, "example.com", true, now), 1);
+        assert_eq!(record_switch(&cfg, "example.com", false, now), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_rules_reports_line_numbers_and_errors() {
+        let dir = std::env::temp_dir().join(format!("edge-dns-conf-{}-{}", std::process::id(), now_unix()));
+        let _ = fs::create_dir_all(&dir);
+        let conf = dir.join("conf");
+        fs::write(&conf, "# c\nexample.com|https://example.com/robots.txt|192.0.2.1\nbadline\nx.example|u|999.1.1.1\n").unwrap();
+        let cfg = Cfg { conf: conf.to_string_lossy().to_string(), ..Cfg::load_default_for_test() };
+        let (rules, errs) = parse_rules(&cfg);
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].host, "example.com");
+        assert!(errs.iter().any(|e| e.contains(":3 ")), "第 3 行错误应带行号: {:?}", errs);
+        assert!(errs.iter().any(|e| e.contains(":4 ") && e.contains("999.1.1.1")), "{:?}", errs);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

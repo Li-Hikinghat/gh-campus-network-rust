@@ -12,13 +12,13 @@ const DEFAULTS: [&str; 6] = [
     "monitor /tmp/monitor.json 60",
 ];
 
-pub struct Runner { pub check: bool, pub verbose: bool, pub conf: String }
+pub(crate) struct Runner { pub check: bool, pub verbose: bool, pub conf: String }
 impl Runner {
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Runner { check: false, verbose: false, conf: env_or("GUARDIAN_CHECK_CONF", "/etc/guardian-check.conf") }
     }
-    fn say(&self, msg: &str) {
-        if !self.check { log_syslog("guardian-check", msg); }
+    fn say(&self, level: &str, event: &str, msg: &str) {
+        if !self.check { log_msg("guardian-check", level, event, msg); }
         if self.verbose { println!("{}", msg); }
     }
     fn load_service(&self, name: &str) -> Option<String> {
@@ -36,17 +36,17 @@ impl Runner {
             if !last.is_empty() && !last.is_empty() && last.bytes().all(|b| b.is_ascii_digit()) && last.len() <= 18
                 && let Ok(last_n) = last.parse::<i64>()
                     && last_n <= up && up - last_n < RESTART_GAP {
-                        self.say(&format!("{} 仍异常（{}），{}s 前已恢复过，跳过", key, reason, up - last_n));
+                        self.say("info", "check.cooldown", &format!("{} 仍异常（{}），{}s 前已恢复过，跳过", key, reason, up - last_n));
                         return;
                     }
         }
-        if self.check { self.say(&format!("{} 需要 {}（{}），仅检查", key, action, reason)); return; }
-        self.say(&format!("{} {}：{}", action, key, reason));
+        if self.check { self.say("info", "check.recover_dry", &format!("{} 需要 {}（{}），仅检查", key, action, reason)); return; }
+        self.say("warn", "check.recover", &format!("{} {}：{}", action, key, reason));
         let (_, ok) = run_stdout(&format!("/etc/init.d/{}", name), &[action]);
-        if !ok { self.say(&format!("{} {} 失败（rc=1），下轮重试", key, action)); return; }
+        if !ok { self.say("warn", "check.recover_failed", &format!("{} {} 失败（rc=1），下轮重试", key, action)); return; }
         let svc = self.load_service(name).unwrap_or_default();
         if svc.is_empty() || service_field(&svc, name, instance, "running") != "true" {
-            self.say(&format!("{} 未确认运行，下轮重试", key)); return;
+            self.say("warn", "check.unverified", &format!("{} 未确认运行，下轮重试", key)); return;
         }
         let _ = write_file(&stamp, &format!("{}\n", up));
         let _ = fs::remove_file(format!("/tmp/guardian-check.{}.miss", key));
@@ -102,13 +102,11 @@ impl Runner {
     }
     fn check_one(&self, up: i64, name: &str, hb: &str, max: i64) {
         if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.' || b == b'-') { return; }
-        if max < 0 { self.say(&format!("{} 心跳阈值无效", name)); return; }
+        if max < 0 { self.say("warn", "check.config_invalid", &format!("{} 心跳阈值无效", name)); return; }
         if !self.has_rc_link(name) { return; }
-        if name == "campus-drcom"
-            && let Some(en) = uci_get("campus-drcom.main.enabled")
-                && matches!(en.trim(), "0" | "off" | "false" | "no" | "disabled") { return; }
-        if name == "monitor" && exists("/tmp/monitor-stopped") { return; }
-        let svc = match self.load_service(name) { Some(s) => s, None => { self.say(&format!("{} 无法读取 procd 状态，跳过", name)); return; } };
+        if name == "campus-drcom" && uci_enabled("campus-drcom.main.enabled") == Some(false) { return; }
+        if name == "monitor" && exists(&crate::langate::monitor_stopped()) { return; }
+        let svc = match self.load_service(name) { Some(s) => s, None => { self.say("warn", "check.unreadable", &format!("{} 无法读取 procd 状态，跳过", name)); return; } };
         let mut instance = "instance1";
         let mut running = service_field(&svc, name, instance, "running");
         if running.is_empty() { instance = "main"; running = service_field(&svc, name, instance, "running"); }
@@ -121,32 +119,45 @@ impl Runner {
         if let Some(age) = self.heartbeat_age(up, name, hb, max, &pid) {
             if !self.check { let _ = fs::remove_file(&miss); }
             if age > max { self.recover(up, name, name, "restart", &format!("心跳 {}s 超过 {}s", age, max), instance); return; }
-            if self.verbose { self.say(&format!("{} 主进程运行中，心跳 {}s", name, age)); }
+            if self.verbose { self.say("info", "check.heartbeat_ok", &format!("{} 主进程运行中，心跳 {}s", name, age)); }
         } else {
             let count = read_trim(&miss).ok().and_then(|s| s.parse::<i64>().ok()).unwrap_or(0) + 1;
             if !self.check { let _ = write_file(&miss, &format!("{}\n", count)); }
             if count >= MISS_LIMIT { self.recover(up, name, name, "restart", &format!("连续 {} 轮无有效心跳", count), instance); return; }
-            if self.verbose { self.say(&format!("{} 无有效心跳（{}/{}）", name, count, MISS_LIMIT)); }
+            if self.verbose { self.say("info", "check.miss", &format!("{} 无有效心跳（{}/{}）", name, count, MISS_LIMIT)); }
         }
         if name == "guardian-gate" && service_field(&svc, name, "jump", "running") == "false"
-            && !exists("/tmp/monitor-stopped") && non_empty_file("/www/monitor/index.html")
+            && !exists(&crate::langate::monitor_stopped()) && non_empty_file("/www/monitor/index.html")
             && is_executable("/www/cgi-bin/monitor") && is_executable("/usr/libexec/monitor-jump/jump") {
             self.recover(up, name, &format!("{}.jump", name), "reload", "跳转进程不在", "jump");
         }
     }
-    pub fn run(&self) -> i32 {
-        let up = match uptime_seconds() { Ok(v) if v >= 0 => v, _ => { self.say("缺少 uptime 或 jsonfilter，本轮跳过"); return 1; } };
-        if !look_path("jsonfilter") { self.say("缺少 uptime 或 jsonfilter，本轮跳过"); return 1; }
+    pub(crate) fn run(&self) -> i32 {
+        let up = match uptime_seconds() { Ok(v) if v >= 0 => v, _ => { self.say("warn", "check.skip", "缺少 uptime 或 jsonfilter，本轮跳过"); return 1; } };
+        if !look_path("jsonfilter") { self.say("warn", "check.skip", "缺少 uptime 或 jsonfilter，本轮跳过"); return 1; }
         let lines: Vec<String> = match fs::read_to_string(&self.conf) {
             Ok(s) if !s.is_empty() => s.trim_end_matches('\n').split('\n').map(|x| x.to_string()).collect(),
             _ => DEFAULTS.iter().map(|x| x.to_string()).collect(),
         };
+        let mut idx = 0usize;
         for line in lines {
+            idx += 1;
             let f: Vec<&str> = line.split_whitespace().collect();
             if f.is_empty() || f[0].starts_with('#') { continue; }
             let name = f[0];
             let hb = if f.len() > 1 { f[1] } else { "" };
-            let max = if f.len() > 2 && !f[2].is_empty() { num(f[2], 300) } else { 300 };
+            let max = if f.len() > 2 && !f[2].is_empty() {
+                let raw = f[2];
+                let ok = raw.strip_prefix('-').unwrap_or(raw);
+                let parsed = if !ok.is_empty() && ok.bytes().all(|b| b.is_ascii_digit()) { raw.parse::<i64>().ok() } else { None };
+                match parsed {
+                    Some(v) => v,
+                    None => {
+                        self.say("warn", "check.config_invalid", &format!("{}:{} 心跳阈值无效（{}），使用默认 300s", self.conf, idx, raw));
+                        300
+                    }
+                }
+            } else { 300 };
             self.check_one(up, name, hb, max);
         }
         0

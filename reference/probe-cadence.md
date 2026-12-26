@@ -12,7 +12,7 @@
 |---|---|---|---|---|
 | `net-guardian.sh guard` | 固定 20 s | **12–28 s 真随机**（失败 5–10 s，degraded 20–40 s） | 缓存时间戳差：23、27、17、17 s | 去指纹；故障时收紧，见 §3 |
 | `diag-log.sh` | 固定 30 s | **30±10 s 真随机** | 日志时间：27、39、36 s | 同上 |
-| `edge-dns.sh` | 早期 `dns-pin.sh` 用 `awk srand(时间)` 取 2–6 分钟（已删除） | **每域名自适应 60–300 s**（初始 120，稳定 +60，切换 −60，全不通压到 60）；批量探测之间 3–7 s 真随机冷却 | — | 节拍随结果自适应；随机只用于冷却与 DoH 选源（`/dev/urandom`） |
+| `campusnet edge-dns` | 早期 `dns-pin.sh` 用 `awk srand(时间)` 取 2–6 分钟（已删除） | **Rust 版：cron 每分钟唤醒，不做自适应节拍**（`iv` 固定输出 `EDNS_IV_INIT`）；批量探测之间 3–7 s 真随机冷却 | — | 随机只用于冷却与 DoH 选源（`/dev/urandom`）；sh 版的自适应 60–300 s 未移植 |
 | `ntpd` | 64 s → 1024 s 退避 | 不变 | 4 个源 | 协议自带退避，本来就是不规则 |
 
 "真随机"的实现：sh 版为 `scripts/urandom.sh`（历史文件，Rust 仓库已不含）；Rust 版对应 `src/util.rs` 的 `rand_range`，熵源同为 `/dev/urandom`（内核 CSPRNG，可用 `URANDOM_DEV` 覆盖），

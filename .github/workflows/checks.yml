@@ -5,6 +5,7 @@ name: checks
 #   - cargo build --release --locked   发布构建零报错
 #   - cargo test --locked              现有单元测试全过
 #   - cargo clippy --locked --all-targets -- -D warnings   Clippy 零告警（告警视为报错）
+#   - 配置示例与代码读取的环境变量集合一致、CLI 版本/帮助/参数错退出码检查
 #   - cargo fmt 仅作提示，不阻塞（仓库尚未把整体格式化列为硬性要求）
 #
 # 与 AGENTS.md 第 6 节构建与编译纪律一致；main 的 main-checks 规则集已把
@@ -46,6 +47,56 @@ jobs:
 
       - name: Clippy 零告警检查
         run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: 环境变量示例与代码读取集合一致性
+        run: |
+          python3 - <<'PY'
+          import re, sys
+          src = open('src/edgedns.rs', encoding='utf-8').read()
+          m = re.search(r'const EDNS_KEYS: &\[&str\] = &\[(.*?)\];', src, re.S)
+          if not m:
+              print('未找到 EDNS_KEYS 常量'); sys.exit(1)
+          keys = set(re.findall(r'"(EDNS_[A-Z0-9_]+)"', m.group(1)))
+          ex = open('scripts/edge-dns.env.example', encoding='utf-8').read()
+          ex_keys = set(re.findall(r'^#?(EDNS_[A-Z0-9_]+)=', ex, re.M))
+          if keys != ex_keys:
+              print('env 示例与 EDNS_KEYS 不一致')
+              print('代码有而示例缺:', sorted(keys - ex_keys))
+              print('示例有而代码不读:', sorted(ex_keys - keys))
+              sys.exit(1)
+          print(f'env 示例一致: {len(keys)} 项')
+          PY
+
+      - name: 日志与旧双写检查
+        run: |
+          if grep -R "fn log_syslog" src/; then
+            echo "::error::仍有已删除的 log_syslog 双写实现"
+            exit 1
+          fi
+          grep -q '"-p"' src/util.rs || { echo "::error::log_msg 未使用 logger -p 指定级别"; exit 1; }
+          echo "日志检查通过"
+
+      - name: CLI 版本/帮助/退出码自检
+        run: |
+          set -eu
+          BIN=./target/release/campusnet
+          "$BIN" --version | grep -q '^campusnet v'
+          "$BIN" --help >/dev/null
+          "$BIN" net-state -h >/dev/null
+          "$BIN" edge-dns --version | grep -q '^campusnet v'
+          "$BIN" edge-dns --help >/dev/null
+          "$BIN" install --help >/dev/null
+          set +e
+          "$BIN" >/dev/null 2>&1; rc=$?
+          [ "$rc" -eq 64 ] || { echo "::error::无参数退出码应为 64，实际 $rc"; exit 1; }
+          "$BIN" net-state -w >/dev/null 2>&1; rc=$?
+          [ "$rc" -eq 64 ] || { echo "::error::net-state -w 缺值退出码应为 64，实际 $rc"; exit 1; }
+          "$BIN" edge-dns --bogus >/dev/null 2>&1; rc=$?
+          [ "$rc" -eq 64 ] || { echo "::error::edge-dns 未知参数退出码应为 64，实际 $rc"; exit 1; }
+          "$BIN" install --dry-run >/dev/null 2>&1; rc=$?
+          [ "$rc" -eq 64 ] || { echo "::error::install --dry-run 缺账号退出码应为 64，实际 $rc"; exit 1; }
+          set -e
+          echo "CLI 自检通过"
 
       - name: 格式提示（不阻塞）
         run: cargo fmt --all -- --check || echo "::notice::rustfmt 提示：现有代码尚未整体格式化，本步不阻塞合并"
