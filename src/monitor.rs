@@ -257,9 +257,68 @@ pub(crate) fn jump() -> i32 {
 struct Collector { out: String, lan_if: String, wan_if: String, share: String, dev: String,
     phys_if: String, r24_if: String, r5_if: String, pin: String, nap: u64,
     cnt: u64, disk: String, sharej: String, emmc: String, health: String, has_disk: bool,
+    clients: String,
     p_total: f64, p_idle: f64, p_now: f64, p_wr: f64, p_wt: f64, p_lr: f64, p_lt: f64,
     p_dr: f64, p_dw: f64, p_pr: f64, p_pt: f64, p24r: f64, p24t: f64, p5r: f64, p5t: f64,
     s_rx: f64, s_tx: f64 }
+
+// ---- WiFi 连接设备（协商速率）----
+// iwinfo <接口> assoclist 每台设备是一段：MAC 行 + RX/TX 两行（老固件可能没有速率行）。
+// 只保留速率（Mbit/s，取整），MAC 不输出；页面按序号叫「设备1」「设备2」。
+// 5G + 2.4G 各查一次实测约 7 ms CPU，所以只在 10 秒一次的慢刷新里查。
+fn rate_mbit(rest: &str) -> i64 {
+    let Some(offset) = rest.find(" MBit/s") else { return -1; };
+    match rest[..offset].trim().parse::<f64>() {
+        Ok(value) => value.round() as i64,
+        Err(_) => -1,
+    }
+}
+
+fn is_mac_line(line: &str) -> bool {
+    let mac = line.split_whitespace().next().unwrap_or("");
+    let parts: Vec<&str> = mac.split(':').collect();
+    parts.len() == 6 && parts.iter().all(|part| part.len() == 2 && part.chars().all(|letter| letter.is_ascii_hexdigit()))
+}
+
+pub(crate) fn parse_assoclist(text: &str) -> String {
+    let mut stations: Vec<(i64, i64)> = Vec::new();     // (tx 下行, rx 上行)
+    let mut current: Option<(i64, i64)> = None;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if is_mac_line(trimmed) {
+            if let Some(station) = current.take() { stations.push(station); }
+            current = Some((-1, -1));
+            continue;
+        }
+        let Some(station) = current.as_mut() else { continue; };
+        if let Some(rest) = trimmed.strip_prefix("TX:") {
+            station.0 = rate_mbit(rest);
+        } else if let Some(rest) = trimmed.strip_prefix("RX:") {
+            station.1 = rate_mbit(rest);
+        }
+    }
+    if let Some(station) = current.take() { stations.push(station); }
+    let mut out = String::from("[");
+    for (index, (tx, rx)) in stations.iter().enumerate() {
+        if index > 0 { out.push(','); }
+        out.push_str(&format!("{{\"tx\":{},\"rx\":{}}}", tx, rx));
+    }
+    out.push(']');
+    out
+}
+
+fn assoc_json(iface: &str) -> String {
+    let (out, ok) = run_stdout("iwinfo", &[iface, "assoclist"]);
+    if !ok { return "null".into(); }
+    parse_assoclist(&out)
+}
+
+fn clients_json(r5_if: &str, r24_if: &str) -> String {
+    let w5 = assoc_json(r5_if);
+    let w24 = assoc_json(r24_if);
+    if w5 == "null" && w24 == "null" { return "null".into(); }
+    format!("{{\"w5\":{},\"w24\":{}}}", w5, w24)
+}
 
 impl Collector {
     fn new() -> Self {
@@ -271,6 +330,7 @@ impl Collector {
             disk: "{\"root\":{\"used\":0,\"total\":1,\"pct\":0},\"tmp\":{\"used\":0,\"total\":1,\"pct\":0}}".into(),
             sharej: "{\"used\":0,\"total\":1,\"avail\":0,\"pct\":0}".into(),
             emmc: "{\"life\":\"-\",\"eol\":\"-\"}".into(), health: health_json(), has_disk: false,
+            clients: "null".into(),
             p_total: 0.0, p_idle: 0.0, p_now: 0.0, p_wr: 0.0, p_wt: 0.0, p_lr: 0.0, p_lt: 0.0,
             p_dr: 0.0, p_dw: 0.0, p_pr: 0.0, p_pt: 0.0, p24r: 0.0, p24t: 0.0, p5r: 0.0, p5t: 0.0,
             s_rx: 0.0, s_tx: 0.0 }
@@ -322,6 +382,7 @@ impl Collector {
                 log_msg("monitor", "warn", "monitor.ns_write_failed", &format!("写入 {} 失败", ns_path));
             }
         let h = health_json(); if !h.is_empty() { self.health = h; }
+        self.clients = clients_json(&self.r5_if, &self.r24_if);
     }
     fn pin_list(&self) -> String {
         // PIN_STATUS 优先；/tmp/dns-pin.status 仅作旧版兼容回退（新部署不再写该文件）。
@@ -391,10 +452,10 @@ impl Collector {
         let used = mt - ma;
         self.s_rx = (self.s_rx + rx * dt).trunc(); self.s_tx = (self.s_tx + tx * dt).trunc();
         let plist = self.pin_list();
-        let out = format!("{{\"t\":{},\"up\":{:.0},\"cpu\":{{\"usage\":{:.1},\"temp\":{:.1},\"load\":[{},{},{}]}},\"mem\":{{\"total\":{:.0},\"avail\":{:.0},\"used\":{:.0},\"pct\":{:.1}}},\"disk\":{},\"share\":{},\"net\":{{\"wan\":{{\"rx\":{:.0},\"tx\":{:.0},\"rx_total\":{:.0},\"tx_total\":{:.0}}},\"lan\":{{\"rx\":{:.0},\"tx\":{:.0},\"rx_total\":{:.0},\"tx_total\":{:.0}}},\"s_rx\":{:.0},\"s_tx\":{:.0}}},\"phys\":{{\"rx\":{:.0},\"tx\":{:.0}}},\"wifi\":{{\"r24\":{{\"rx\":{:.0},\"tx\":{:.0}}},\"r5\":{{\"rx\":{:.0},\"tx\":{:.0}}}}},\"conn\":{{\"n\":{:.0},\"max\":{:.0}}},\"dio\":{{\"r\":{:.0},\"w\":{:.0},\"r_total\":{:.0},\"w_total\":{:.0}}},\"has_disk\":{},\"emmc\":{},\"pin\":[{}],\"health\":{}}}",
+        let out = format!("{{\"t\":{},\"up\":{:.0},\"cpu\":{{\"usage\":{:.1},\"temp\":{:.1},\"load\":[{},{},{}]}},\"mem\":{{\"total\":{:.0},\"avail\":{:.0},\"used\":{:.0},\"pct\":{:.1}}},\"disk\":{},\"share\":{},\"net\":{{\"wan\":{{\"rx\":{:.0},\"tx\":{:.0},\"rx_total\":{:.0},\"tx_total\":{:.0}}},\"lan\":{{\"rx\":{:.0},\"tx\":{:.0},\"rx_total\":{:.0},\"tx_total\":{:.0}}},\"s_rx\":{:.0},\"s_tx\":{:.0}}},\"phys\":{{\"rx\":{:.0},\"tx\":{:.0}}},\"wifi\":{{\"r24\":{{\"rx\":{:.0},\"tx\":{:.0}}},\"r5\":{{\"rx\":{:.0},\"tx\":{:.0}}}}},\"conn\":{{\"n\":{:.0},\"max\":{:.0}}},\"dio\":{{\"r\":{:.0},\"w\":{:.0},\"r_total\":{:.0},\"w_total\":{:.0}}},\"has_disk\":{},\"emmc\":{},\"clients\":{},\"pin\":[{}],\"health\":{}}}",
             now_unix(), nowf, usage, temp, lav[0], lav[1], lav[2], mt, ma, used, if mt > 0.0 { 100.0 * used / mt } else { 0.0 },
             self.disk, self.sharej, rx, tx, wr, wt, lrx, ltx, lr, lt, self.s_rx, self.s_tx, prx, ptx, arx, atx, brx, btx,
-            conn, cmax, dir, diw, drd, dwr, self.has_disk, self.emmc, plist, self.health);
+            conn, cmax, dir, diw, drd, dwr, self.has_disk, self.emmc, self.clients, plist, self.health);
         if write_atomic(&self.out, &format!("{}\n", out), 0o644).is_err()
             && log_gate("/tmp/monitor.write-fail.stamp", "fail", 600) {
                 log_msg("monitor", "warn", "monitor.write_failed", &format!("写入 {} 失败", self.out));
@@ -451,5 +512,27 @@ mod tests {
         assert!(out.contains("出口看门狗暂停工作"));
         assert!(out.contains("安装中暂停"));
         let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn assoclist_parses_tx_rx_rates_and_skips_mac() {
+        let sample = "\
+aa:bb:cc:dd:ee:01  -60 dBm / unknown (SNR -60)  0 ms ago
+\tRX: 1080.0 MBit/s, HE-MCS 10, 80MHz, HE-NSS 2, HE-GI 0, HE-DCM 0         0 Pkts.
+\tTX: 1201.0 MBit/s, HE-MCS 11, 80MHz, HE-NSS 2, HE-GI 0, HE-DCM 0         0 Pkts.
+\texpected throughput: unknown
+
+aa:bb:cc:dd:ee:02  -65 dBm / unknown (SNR -65)  0 ms ago
+\tRX: 906.0 MBit/s, HE-MCS 9, 80MHz, HE-NSS 2, HE-GI 1, HE-DCM 0         0 Pkts.
+\tTX: 1201.0 MBit/s, HE-MCS 11, 80MHz, HE-NSS 2, HE-GI 0, HE-DCM 0         0 Pkts.
+";
+        assert_eq!(parse_assoclist(sample), "[{\"tx\":1201,\"rx\":1080},{\"tx\":1201,\"rx\":906}]");
+    }
+
+    #[test]
+    fn assoclist_without_rate_lines_reports_unknown() {
+        let sample = "aa:bb:cc:dd:ee:03  -45 dBm / unknown (SNR -45)  13000 ms ago\n";
+        assert_eq!(parse_assoclist(sample), "[{\"tx\":-1,\"rx\":-1}]");
+        assert_eq!(parse_assoclist(""), "[]");
     }
 }
