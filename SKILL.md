@@ -64,6 +64,17 @@ description: 在 OpenWrt/ImmortalWrt 上为校园网做自动认证与防共享�
 
 > 一句话：**常规合法协议 + 大陆境内合法 DNS 服务商（腾讯云 / 阿里云）+ 目标站点本身，不涉及任何第三方非法连接与请求。**
 
+## 升级步骤
+
+升级时上传与路由器架构匹配的新版 `campusnet`，按「第 3 步：装认证保活」的命令重新运行 `campusnet install`，参数照旧（`<账号> <密码> --vlan <楼栋VLAN>`，需要试切默认出口再加 `--switch`）。先加 `--dry-run` 可只读查看计划，不写任何文件、配置或服务。
+
+```sh
+scp bin/campusnet-<架构> root@<路由器>:/tmp/campusnet
+ssh root@<路由器> 'chmod +x /tmp/campusnet && /tmp/campusnet install <账号> <密码> --vlan <楼栋VLAN>'
+```
+
+升级前先看「操作纪律」，确认现在可以断网。`campusnet install` 会升级已有服务与配置，实跑摘要写入 `/tmp/campusnet-install-summary`；完成后按「验收清单」核对服务状态。
+
 ## 第 0 步（最重要）：先确认这台设备"配不配"
 
 **在动手之前先跑这一组检查。任何一项不满足，后面的步骤都会白做——要么 UA3F 装不上，要么一启动就崩，要么反检测形同虚设。**
