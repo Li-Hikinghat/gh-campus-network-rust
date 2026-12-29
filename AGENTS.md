@@ -1,8 +1,13 @@
 # AGENT 贡献纪律
 
-> **Rust 版说明**：本仓库是 `gh-campus-network` 的 Rust 版。全部功能用 Rust（std-only）重写为单二进制 `campusnet`，源码位于 `src/`，通过 `Cargo.toml` 与 `scripts/build-router.sh` 构建；第 1–5 节与 sh 版仓库保持一致（隐私检查命令换成 Rust 二进制），第 6 节为 Rust 版专属的构建纪律。
+> **Rust 版说明**：本仓库是 `gh-campus-network` 的 Rust 版。全部功能用 Rust（std-only）重写为单二进制 `campusnet`，源码位于 `src/`，通过 `Cargo.toml` 与 `scripts/build-router.sh` 构建；第 0–5 节与 sh 版仓库保持一致（隐私检查命令换成 Rust 二进制），第 6 节为 Rust 版专属的构建纪律。
 
 面向在本仓库工作的 AI / 自动化贡献者。动手前先读本文件；涉及路由器操作的，另见 [SKILL.md](SKILL.md) 的操作纪律与部署步骤。
+
+## 0. 两个仓库等权重开发
+
+- 本仓库（Rust 版，`gh-campus-network-rust`）与 `gh-campus-network`（sh 版）是**等权重**的两个仓库：同一个功能、修复或文档改动，除用户明确说明只改其中一个外，两个仓库都要同步落实。
+- 没有主次、新旧之分：不要因为改动先在其中一个仓库做过，就默认另一个仓库不用跟进，也不要把其中一个当成另一个的草稿或附属。
 
 ## 1. 文档描述要模糊化，不列具体域名
 
