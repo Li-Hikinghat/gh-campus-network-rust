@@ -251,7 +251,7 @@ mod tests {
 
     #[test]
     fn version_constant_comes_from_cargo() {
-        assert_eq!(env!("CARGO_PKG_VERSION"), "1.0.1");
+        assert_eq!(env!("CARGO_PKG_VERSION"), "1.0.2");
     }
 
     #[test]

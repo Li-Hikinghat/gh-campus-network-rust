@@ -1,12 +1,18 @@
 # 历史变更记录
 
-> **Rust 版说明**：本仓库是 `gh-campus-network` 的 Rust 版。全部功能用 Rust（std-only）重写为单二进制 `campusnet`，源码位于 `src/`，通过 `Cargo.toml` 与 `scripts/build-router.sh` 构建。以下为从 sh 版沿用的历史变更记录，保留原文和当时的章节编号；Rust 版自身的变更以 GitHub Releases 与提交记录为准（当前版本为 v1.0.1）。
+> **Rust 版说明**：本仓库是 `gh-campus-network` 的 Rust 版。全部功能用 Rust（std-only）重写为单二进制 `campusnet`，源码位于 `src/`，通过 `Cargo.toml` 与 `scripts/build-router.sh` 构建。以下为从 sh 版沿用的历史变更记录，保留原文和当时的章节编号；Rust 版自身的变更以 GitHub Releases 与提交记录为准（当前版本为 v1.0.2）。
 
 [返回项目首页](README.md) · [目录树](TREE.md)
 
 以下记录保留原文和当时的章节编号。当前部署步骤见[部署手册](SKILL.md)。
 
 ## Rust 版变更
+
+### 1.0.2 - 2026-12-29
+
+- 面板：删掉「LAN 实时速率（对客户端方向）」方块，换成「WiFi 连接设备」卡——按 5G、2.4G 分两段，小标题行带 `Mbit/s`、台数徽标与折叠箭头，单频段超过 6 台默认折叠（手动点过会记住选择）；设备行是状态点 + 匿名序号「设备1」「设备2」 + `↓` 下行 / `↑` 上行协商速率（Mbit/s 取整），数值和状态点按较高速率在红→橙→黄→绿→青→蓝色带上连续着色。采集器慢刷新（每 10 轮）调 `iwinfo <接口> assoclist`（5G 用 `rax0`、2.4G 用 `ra0`，可用 `R5_IF` / `R24_IF` 覆盖），实测一对查询约 7 ms CPU（约 0.07% 单核），远不到需要放弃显示速率的程度；JSON 新增 `clients` 字段（`{"w5":[{"tx":1201,"rx":1080},…],"w24":[…]}`，`tx` 下行、`rx` 上行，-1 表示拿不到该方向速率），不含 MAC 与主机名；`iwinfo` 调不通时整个字段为 `null`，页面显示 `—`。卡片圆角改为 12px、标题前加小竖条、悬停描边微亮；设备列表改为可折叠的网管式列表，卡片高度保持一致；`parse_assoclist` 补单测，SKILL 面板章节同步。
+- 文档：SKILL 选做 B「2.4G 做透明 AP」补提醒，装之前先问用户校园网 WiFi 的名称（SSID），安装时把开放 SSID 一并设成它。
+- 版本号升至 `1.0.2`（预发布）。
 
 ### 1.0.1 - 2026-12-26
 
@@ -17,8 +23,6 @@
 - 隐私：安装输出、日志、认证留档与黑匣子只隐藏账户名与密码（含 `user=`/`userid=` 等及引号形式）和 `JSESSIONID`，VLAN、`acip`、`acname`、校园内网 IP、`gwmac` 等拓扑字段允许回显和记录；`privacy-audit` 默认打码并读取 `PRIVACY_ROOT`；`privacy-check` 默认只输出 `文件:行 [黑名单]`，支持 `PRIVACY_REQUIRE_TERMS=1` fail-closed，历史扫描只报计数；CI 增加不回显自检。
 - CLI：新增全局 `--version`/`-V` 与帮助，子命令 `-h/--help` 输出到 stdout 并退出 0，参数错误统一退出 64；`net-state -w/-t` 缺值或非法报错；`install` 新增 `--dry-run`（不写任何文件）与结构化摘要 `/tmp/campusnet-install-summary`，账号统一 `mask_id` 打码；`edge-dns` 新增 `--check-config`（带行号校验 conf 与参数范围）与 `--version`。
 - 配置与文档：`scripts/edge-dns.env.example` 重写为与 `EDNS_KEYS` 完全一致的 31 项（Rust 版不自动加载，须写入 crontab 行）；`edge-dns.conf.example` 明确要求显式 IPv4 候选；`guardian-box.conf`/`guardian-check.conf` 非法数值记告警并保留默认；路径统一支持环境变量覆盖；模块内 `pub` 收敛为 `pub(crate)`；新增 `reference/logging.md`、`reference/interfaces.md`，更新 `reference/edge-dns.md`、README、SKILL、TREE；`checks` 工作流增加 env 示例集合与 CLI 自检。
-- 面板：删掉「LAN 实时速率（对客户端方向）」方块，换成「WiFi 连接设备」卡——按 5G、2.4G 分两段，小标题行带 `Mbit/s`、台数徽标与折叠箭头，单频段超过 6 台默认折叠（手动点过会记住选择）；设备行是状态点 + 匿名序号「设备1」「设备2」 + `↓` 下行 / `↑` 上行协商速率（Mbit/s 取整），数值和状态点按较高速率在红→橙→黄→绿→青→蓝色带上连续着色。采集器慢刷新（每 10 轮）调 `iwinfo <接口> assoclist`（5G 用 `rax0`、2.4G 用 `ra0`，可用 `R5_IF` / `R24_IF` 覆盖），实测一对查询约 7 ms CPU（约 0.07% 单核），远不到需要放弃显示速率的程度；JSON 新增 `clients` 字段（`{"w5":[{"tx":1201,"rx":1080},…],"w24":[…]}`，`tx` 下行、`rx` 上行，-1 表示拿不到该方向速率），不含 MAC 与主机名；`iwinfo` 调不通时整个字段为 `null`，页面显示 `—`。卡片圆角改为 12px、标题前加小竖条、悬停描边微亮；`parse_assoclist` 补单测，SKILL 面板章节同步。
-- 文档：SKILL 选做 B「2.4G 做透明 AP」补提醒，装之前先问用户校园网 WiFi 的名称（SSID），安装时把开放 SSID 一并设成它。
 - 版本号升至 `1.0.1`（预发布）。
 
 ### 1.0.0 - 2026-12-24
