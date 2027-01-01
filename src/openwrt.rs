@@ -157,6 +157,23 @@ start_service() {
         Asset { path: "/etc/init.d/guardian-box", mode: 0o755, content: INIT_GUARDIAN_BOX.into() },
         Asset { path: "/etc/init.d/guardian-check", mode: 0o755, content: INIT_GUARDIAN_CHECK.into() },
         Asset { path: "/etc/init.d/diag-log", mode: 0o755, content: INIT_DIAG_LOG.into() },
+        Asset { path: "/etc/init.d/netscope", mode: 0o755, content: r#"#!/bin/sh /etc/rc.common
+START=21
+STOP=10
+start() {
+  [ -x /usr/libexec/netscope.sh ] && /usr/libexec/netscope.sh sync >/dev/null 2>&1
+}
+stop() {
+  [ -x /usr/libexec/netscope.sh ] && /usr/libexec/netscope.sh down >/dev/null 2>&1
+}
+reload() {
+  start
+}"#.into() },
+        Asset { path: "/etc/firewall.netscope.dsh", mode: 0o755, content: r#"#!/bin/sh
+if [ -x /usr/libexec/netscope.sh ]; then
+  /usr/libexec/netscope.sh sync >/dev/null 2>&1 || true
+fi
+"#.into() },
         Asset { path: "/etc/firewall.dsh", mode: 0o755, content: DSH_FIREWALL.into() },
         Asset { path: "/etc/portal-block.dsh", mode: 0o755, content: DSH_PORTAL.into() },
         Asset { path: "/etc/guardian-gate.dsh", mode: 0o755, content: DSH_DISGUISE.into() },
@@ -172,6 +189,7 @@ pub(crate) fn compat_wrappers() -> Vec<Asset> {
         Asset { path: "/usr/libexec/campus-drcom.sh", mode: 0o755, content: "#!/bin/sh\nexec /usr/bin/campusnet campus-drcom \"$@\"\n".into() },
         Asset { path: "/usr/libexec/net-guardian.sh", mode: 0o755, content: "#!/bin/sh\nexec /usr/bin/campusnet net-guardian \"$@\"\n".into() },
         Asset { path: "/usr/libexec/edge-dns.sh", mode: 0o755, content: "#!/bin/sh\nexec /usr/bin/campusnet edge-dns \"$@\"\n".into() },
+        Asset { path: "/usr/libexec/netscope.sh", mode: 0o755, content: "#!/bin/sh\nexec /usr/bin/campusnet netscope \"$@\"\n".into() },
         Asset { path: "/usr/libexec/diag-log.sh", mode: 0o755, content: "#!/bin/sh\nexec /usr/bin/campusnet diag-log \"$@\"\n".into() },
         Asset { path: "/usr/libexec/boot-order.sh", mode: 0o755, content: "#!/bin/sh\nexec /usr/bin/campusnet boot-order \"$@\"\n".into() },
         Asset { path: "/usr/libexec/lan-gate.sh", mode: 0o755, content: "#!/bin/sh\nexec /usr/bin/campusnet lan-gate \"$@\"\n".into() },

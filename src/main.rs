@@ -1,5 +1,5 @@
 mod util; mod netstate; mod monitor; mod watchdog; mod diag; mod bootorder; mod privacy; mod ca;
-mod openwrt; mod langate; mod disguise; mod drcom; mod guard; mod edgedns; mod blackbox; mod installer; mod webui;
+mod openwrt; mod langate; mod disguise; mod drcom; mod guard; mod edgedns; mod blackbox; mod installer; mod webui; mod netscope;
 
 use std::env;
 use std::path::Path;
@@ -13,6 +13,7 @@ fn argv0_map(name: &str) -> Option<&'static str> {
         "edge-dns.sh" => "edge-dns", "wb-blackbox.sh" => "wb-blackbox", "probe-watchdog.sh" => "probe-watchdog",
         "diag-log.sh" => "diag-log", "boot-order.sh" => "boot-order", "lan-gate.sh" => "lan-gate",
         "monitor-daemon" => "monitor-daemon", "monitor-health.sh" => "monitor-health", "cgi-monitor" => "monitor-cgi",
+        "netscope.sh" => "netscope",
         "jump" => "monitor-jump", "install.sh" => "install", "privacy-audit.py" => "privacy-audit",
         "privacy-check.sh" => "privacy-check", "distrust-ca.sh" => "distrust-ca", _ => return None,
     })
@@ -21,7 +22,7 @@ const COMMANDS: &[&str] = &[
     "net-state", "wan-probe", "urandom", "campus-drcom", "net-guardian", "edge-dns", "diag-log", "boot-order",
     "lan-gate", "monitor-daemon", "monitor-health", "monitor-cgi", "monitor-jump", "privacy-audit",
     "privacy-check", "distrust-ca", "install", "install-monitor", "apbridge", "wifi24off", "firewall-dsh",
-    "portal-block-dsh", "guardian-gate-dsh", "webui",
+    "portal-block-dsh", "guardian-gate-dsh", "webui", "netscope",
 ];
 fn usage_text() -> String {
     let mut s = String::new();
@@ -205,7 +206,7 @@ fn cmd_webui(args: &[String]) -> i32 {
 fn run(sub: &str, args: &[String]) -> i32 {
     // 子命令级 -h/--help 统一到 stdout、退出 0（除需要与业务参数一起解析的命令外，都在各处理函数内先判断）。
     if args.iter().any(|a| is_help_flag(a))
-        && !matches!(sub, "install" | "net-state" | "edge-dns" | "privacy-audit" | "privacy-check" | "distrust-ca" | "monitor-jump" | "monitor-cgi") {
+        && !matches!(sub, "install" | "net-state" | "edge-dns" | "privacy-audit" | "privacy-check" | "distrust-ca" | "monitor-jump" | "monitor-cgi" | "netscope") {
         print!("{}", usage_text());
         return 0;
     }
@@ -238,6 +239,7 @@ fn run(sub: &str, args: &[String]) -> i32 {
         "portal-block-dsh" => openwrt::portal_block_dsh(),
         "guardian-gate-dsh" => openwrt::guardian_gate_dsh(args),
         "disguise-gate-dsh" => openwrt::disguise_gate_dsh(args),
+        "netscope" => netscope::main_entry(args),
         "webui" => cmd_webui(args),
         "help" | "-h" | "--help" => { print_help(); 0 }
         "--version" | "-V" => version(),
