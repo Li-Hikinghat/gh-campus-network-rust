@@ -35,6 +35,7 @@ campus-network-rust/
 │   ├── diag.rs                    # diag-log：断网取证采样器（30±10s 一行，定位完就停）
 │   ├── bootorder.rs               # boot-order：开机顺序唯一出处（幂等，UA3F 升级后重跑）
 │   ├── edgedns.rs                 # edge-dns：DNS 钉住（评分 + 多 A）
+│   ├── netscope.rs                # netscope：境外非白名单限速（观察/限速/关闭，iptables + ipset + hashlimit）
 │   ├── monitor.rs                 # monitor-daemon / monitor-health / monitor-cgi / monitor-jump
 │   ├── ca.rs                      # distrust-ca：按关键字撤销某个 CA（重建 bundle，自动备份）
 │   ├── privacy.rs                 # privacy-audit / privacy-check：隐私自检与本地黑名单扫描
@@ -46,14 +47,16 @@ campus-network-rust/
 ├── scripts/
 │   ├── build-router.sh            # 交叉编译到 aarch64 musl 静态二进制（bin/campusnet-aarch64_*）
 │   ├── edge-dns.conf.example      # 候选 IP 配置样例（域名|探测URL|候选IP|测速URL；Rust 版要求显式 IPv4 候选）
-│   └── edge-dns.env.example       # 31 个 EDNS_* 环境变量样例（Rust 版不自动加载，需写在 crontab 行或进程环境）
+│   ├── edge-dns.env.example       # 31 个 EDNS_* 环境变量样例（Rust 版不自动加载，需写在 crontab 行或进程环境）
+│   └── netscope.env.example       # netscope 配置样例（白名单、放行网段、限速参数）
 ├── reference/
 │   ├── portal-protocol.md         # 门户协议与抓包证据
 │   ├── net-state.md               # "有网/没网"的口径：五态理由、判据顺序、调用方式
 │   ├── probe-cadence.md           # 探测节拍实测：各模块的真实间隔 + 小米设备的行为
 │   ├── logging.md                 # 日志通道、级别、tag/事件、限频、轮转与隐私口径
 │   ├── interfaces.md              # edge-dns.status 契约、CLI 退出码、安装摘要、布尔语义、路径环境变量
-│   └── edge-dns.md                # DNS 钉住：判定方法、Rust 版评分/池规则、客户端侧坑、故障注入与回滚
+│   ├── edge-dns.md                # DNS 钉住：判定方法、Rust 版评分/池规则、客户端侧坑、故障注入与回滚
+│   └── netscope.md                # 境外非白名单限速：策略、规则、文件清单、运维与实测数据
 └── tools/
     ├── privacy-patterns.txt       # 隐私检查的匹配规则
     └── privacy-allowlist.txt      # 允许的「基础设施地址」清单

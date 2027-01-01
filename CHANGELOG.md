@@ -8,6 +8,10 @@
 
 ## Rust 版变更
 
+### 未发布 - 2027-01-01
+
+- 新增境外非白名单限速（选做 H，netscope）：`campusnet netscope` 支持 `sync` / `tick` / `observe` / `enforce` / `off` / `down` / `update-cn` / `status`。按目的地址把流量分为白名单设备（`NS_WL`，静态 IP 与 DHCP 租约主机名动态匹配）、edge-dns 钉住地址（`NS_EDGE`）、Apple/Microsoft 网段（`NS_BIG3`）、国内 IPv4 网段（`NS_CN`，每日 04:17 更新）、本地网段（`NS_LOCAL`）与“其他境外”；`enforce` 模式仅对“其他境外”进出双向按设备做 10 KB/s（突发 20 KB）令牌桶限速，`observe` 模式只做计数，`off` 只拆规则跳转。mangle `PREROUTING` 在 `UA3F` 之前插入 `NS_ENF_SKIP`，filter `FORWARD` 挂 `NS_ENF_OUT` / `NS_ENF_IN` 并按固定顺序放行后 hashlimit 丢弃超额包；7 个 ipset 集合通过临时集合、条目数校验与 `ipset swap` 原子重建。`campusnet install` 生成兼容包装 `/usr/libexec/netscope.sh`、init 脚本 `/etc/init.d/netscope` 与 fw3 钩子 `/etc/firewall.netscope.dsh`；新增 `scripts/netscope.env.example` 与 `reference/netscope.md`，SKILL 选做 H、README、TREE 同步。实测 7 个集合合计约 176.8 KB 内核内存，`tick` 240–380 ms，部署前后 `MemAvailable` 759.9 → 756–758 MB。
+
 ### 1.0.2 - 2026-12-29
 
 - 面板：删掉「LAN 实时速率（对客户端方向）」方块，换成「WiFi 连接设备」卡——按 5G、2.4G 分两段，小标题行带 `Mbit/s`、台数徽标与折叠箭头，单频段超过 6 台默认折叠（手动点过会记住选择）；设备行是状态点 + 匿名序号「设备1」「设备2」 + `↓` 下行 / `↑` 上行协商速率（Mbit/s 取整），数值和状态点按较高速率在红→橙→黄→绿→青→蓝色带上连续着色。采集器慢刷新（每 10 轮）调 `iwinfo <接口> assoclist`（5G 用 `rax0`、2.4G 用 `ra0`，可用 `R5_IF` / `R24_IF` 覆盖），实测一对查询约 7 ms CPU（约 0.07% 单核），远不到需要放弃显示速率的程度；JSON 新增 `clients` 字段（`{"w5":[{"tx":1201,"rx":1080},…],"w24":[…]}`，`tx` 下行、`rx` 上行，-1 表示拿不到该方向速率），不含 MAC 与主机名；`iwinfo` 调不通时整个字段为 `null`，页面显示 `—`。卡片圆角改为 12px、标题前加小竖条、悬停描边微亮；设备列表改为可折叠的网管式列表，卡片高度保持一致；`parse_assoclist` 补单测，SKILL 面板章节同步。

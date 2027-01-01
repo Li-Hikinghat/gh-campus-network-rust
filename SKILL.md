@@ -58,6 +58,7 @@ description: 在 OpenWrt/ImmortalWrt 上为校园网做自动认证与防共享�
 | `connect.rom.miui.com` / `connectivitycheck.platform.hicloud.com` 的 `generate_204` | 判认证是否真的通了（只认 204）                                                        | HTTP                              | `campus-drcom.sh`、`net-guardian.sh`、`wan-probe.sh`、`diag-log.sh` |
 | 自己在 `edge-dns.conf` 里列出的目标站点                                             | 只判可达性                                                                            | HTTPS HEAD，必要时前 1 KB         | `edge-dns.sh`                                                                            |
 | `ua-check.stagoh.com`（UA3F 项目自带的检测页，可改 `GUARDIAN_GATE_FUNC_URL`）       | 确认 UA 改写真的生效                                                                  | HTTP                              | `net-guardian.sh`                                                                       |
+| `ispip.clang.cn` 的 `all_cn.txt`                                                    | 下载国内 IPv4 网段清单（netscope 每日更新）                                           | HTTPS                             | `netscope`                                                                               |
 
 **明确不做**：不做端口扫描 / 爆破 / 漏洞利用 / DoS；不下载、不解析、不存储业务内容（探测只取响应头，必要时前 1 KB）；不采集、不上传任何用户数据（诊断只落本机 `/tmp` 与 `/www/monitor/`，不出网）；不绕过计费策略；不涉及任何第三方非法连接与请求。
 
@@ -687,16 +688,17 @@ logread | grep 'login attempt' | tail -3
 | diag-log.sh（含 init.d） | 可选（断网取证） | 5.3 KB | 0.9 MB（峰值 ≈2 MB） |
 | wifi24off.init | 可选（第 7 步按需） | 0.9 KB | 0（开机一次性） |
 | apbridge.init | 可选（选做 B） | 1.4 KB | 0（开机一次性） |
+| netscope 配置与运行数据（sh 版口径） | 可选（选做 H） | ≈92 KB（含约 67 KB 国内网段清单） | 0（cron 每分钟 tick，单轮 240–380 ms；7 个 ipset 集合内核内存约 176.8 KB） |
 
 三种模式合计：
 
 | 模式 | 储存 | 常驻内存 | 口径 |
 | --- | --- | --- | --- |
 | 精简（仅装必要内容） | ≈15.24 MB | ≈21.9 MB | UA3F＋自动认证最小集：campus-drcom.sh ＋ 它直接 source 的 lan-gate.sh、wan-probe.sh ＋ 对应配置与自启；不含看门狗、黑匣子、伪装闸门、其余公共库与钩子 |
-| 全量 | ≈15.46 MB | ≈27.3 MB | 精简＋表内“自定义”与“可选”全部项目（wifi24off/apbridge 二选一，文件都计入；选做 A/E/G 不改常驻，B/F 互斥且都不常驻） |
+| 全量 | ≈15.55 MB | ≈27.3 MB | 精简＋表内“自定义”与“可选”全部项目（wifi24off/apbridge 二选一，文件都计入；选做 A/E/G/H 不改常驻，B/F 互斥且都不常驻） |
 | 用户自定义 | 15.24 MB＋所选增量 | 21.9 MB＋所选增量 | 精简＋按上表逐项相加（看门狗、黑匣子、闸门等原第 0–8 步项目也按增量选装） |
 
-- 自定义增量：看护脚本 net-guardian.sh +64.2 KB（含 4 个 init 包装与 guardian-gate.dsh）/ 每个常驻角色 +1.0 MB（闸门另加跳转 uhttpd 0.6 MB；进程看门狗走 cron，0，运行瞬间 ≈1.5 MB）；其余公共库与钩子 +18.6 KB / 0；其余配置 +0.4 KB / 0；面板 +60.9 KB / +0.9 MB；edge-dns +76.2 KB / 0；diag-log +5.3 KB / +0.9 MB；wifi24off 或 apbridge +1 KB 左右 / 0。
+- 自定义增量：看护脚本 net-guardian.sh +64.2 KB（含 4 个 init 包装与 guardian-gate.dsh）/ 每个常驻角色 +1.0 MB（闸门另加跳转 uhttpd 0.6 MB；进程看门狗走 cron，0，运行瞬间 ≈1.5 MB）；其余公共库与钩子 +18.6 KB / 0；其余配置 +0.4 KB / 0；面板 +60.9 KB / +0.9 MB；edge-dns +76.2 KB / 0；netscope +92 KB / 0；diag-log +5.3 KB / +0.9 MB；wifi24off 或 apbridge +1 KB 左右 / 0。
 - 例：补齐原第 0–8 步完整核心（看护脚本＋其余公共库与配置）≈15.32 MB 储存、25.5 MB 内存；精简＋面板＋edge-dns ≈15.37 MB 储存、22.8 MB 内存。
 - 精简为什么还留这几份库（sh 版口径）：campus-drcom.sh 启动即 `. /usr/libexec/net-lib.sh || exit 1` 和 `. /usr/libexec/lan-gate.sh || exit 1`，缺了直接退出；`net-lib.sh` 在 `wan-probe.sh` 缺失时退化成一次裸 `curl`（不写共享缓存）。Rust 版把公共函数与各模块编进同一个二进制，不存在脚本缺库退出的问题；最小组合实测可正常常驻（RSS 1,024 KB）。
 - 内存随并发连接数增长（UA3F HTTP 代理模式，keep-alive 长连接实测）：0 条约 21 MB、10 条 22.8 MB、100 条 27–28 MB、500 条 41–42 MB、1000 条 54–55 MB、2000 条 72 MB（平均约 25–35 KB/连接）。连接全部断开后 RSS 2 分钟内不回落（fd 已回到基线），按峰值预留内存。
@@ -719,6 +721,7 @@ logread | grep 'login attempt' | tail -3
 | **选做 E** | 现场卫生             | 第 12 步         | 清理空转服务、废弃脚本、`/tmp` 垃圾；会 `disable` 服务，装前先看清单                                             |
 | **选做 F** | 2.4G 做备用出口      | 第 13 步         | 手机热点/另一台 AP 当备份上行；**默认不做**（作者未实装），它把看门狗改回"可摘默认路由"，与第 4 步单出口模型冲突 |
 | **选做 G** | CA 信任库更新与撤信  | （原第 8 步内）  | 更新根证书、撤信 emSign；只影响路由器本机 HTTPS，不需重启服务                                                    |
+| **选做 H** | 境外非白名单限速     | —                | 对非白名单设备访问“其他境外”的 IPv4 流量按设备限速 10 KB/s；白名单、edge-dns 地址、Apple/Microsoft、国内网段与内网全部放行 |
 
 **已知冲突（不能全装，按需挑 1–2 项）**：
 
@@ -1295,6 +1298,54 @@ curl -sS https://dv-g3b-emudhra.we-have-a-problem.com/                # 必须�
 
 **回滚**：`tar -xzf /tmp/ssl-certs-bak-<日期>.tgz -C /` 覆盖回 `/etc/ssl` 即可（本地那份备份长期有效）。
 
+### 选做 H：境外非白名单限速（netscope）
+
+作用：**非白名单设备**访问“其他境外 IPv4”的流量双向限速 10 KB/s（突发 20 KB），每台设备独立额度；白名单设备、edge-dns 地址、Apple/Microsoft、国内网段与本地/内网全部放行。只处理经路由器转发的 IPv4 流量，不识别域名或协议。完整策略、规则、实测数据与卸载见 `reference/netscope.md`。
+
+**部署**（依赖 `iptables` legacy、`ipset`、`xt_hashlimit`、`xt_comment`，先确认 `lsmod | grep -E 'xt_set|xt_hashlimit|xt_comment'`）：
+
+```sh
+# 0) 升级到含 netscope 的版本后先重跑一次 campusnet install，生成兼容包装、init 与 fw3 钩子
+# 1) 配置文件与运行目录
+cp scripts/netscope.env.example /etc/netscope.env && chmod 644 /etc/netscope.env
+mkdir -p /etc/netscope/data /etc/netscope/state
+
+# 2) 按现场填写白名单（NS_WL_IPS / NS_WL_HOSTNAMES，主机名与 /tmp/dhcp.leases 第 4 列一致）
+#    首次拉取国内网段（也可在部署前把清单放到 /etc/netscope/cn.txt）
+/usr/libexec/netscope.sh update-cn
+
+# 3) 选模式：enforce = 限速；observe = 只统计；off = 关闭
+/usr/libexec/netscope.sh enforce
+
+# 4) 持久化：防火墙重载钩子、开机自启、计划任务
+uci set firewall.netscope=include
+uci set firewall.netscope.name='netscope'
+uci set firewall.netscope.type='script'
+uci set firewall.netscope.path='/etc/firewall.netscope.dsh'
+uci set firewall.netscope.reload='1'
+uci set firewall.netscope.enabled='1'
+uci commit firewall
+/etc/init.d/netscope enable
+( crontab -l 2>/dev/null | grep -v '/usr/libexec/netscope\.sh'
+  echo '* * * * * /usr/libexec/netscope.sh tick'
+  echo '17 4 * * * /usr/libexec/netscope.sh update-cn' ) | crontab -
+/etc/init.d/cron restart
+```
+
+**验证**：
+
+```sh
+cat /etc/netscope/phase                          # enforce
+/usr/libexec/netscope.sh status                  # 7 个 NS_* 集合 + 规则
+ipset list NS_WL | sed -n '/Members:/,$p'        # 白名单成员
+iptables -t mangle -S PREROUTING                 # NS_ENF_SKIP 位于 UA3F 之前
+iptables -S NS_ENF_OUT ; iptables -S NS_ENF_IN   # hashlimit above 10kb/s burst 20kb
+ls -l /proc/net/ipt_hashlimit/                   # 存在 NS_IN、NS_OUT
+tail -3 /etc/netscope/data/observe.csv | cut -d, -f1-11
+```
+
+`campusnet netscope` 与 `/usr/libexec/netscope.sh` 等价；配置从 `/etc/netscope.env` 读取（只解析 `NS_*` 键值，不执行 shell）。**运维**：`/usr/libexec/netscope.sh off` 临时关闭限速；`enforce` 重新开启；改完 `/etc/netscope.env` 执行 `sync`；`tick` 每分钟同步集合与写 CSV。白名单手机按 DHCP 主机名匹配，随机 MAC 导致主机名变化时需把新主机名加入 `NS_WL_HOSTNAMES` 并 `sync`。实测 7 个集合合计约 176.8 KB 内核内存，`tick` 240–380 ms，部署前后 `MemAvailable` 759.9 → 756–758 MB。**注意**：仅 IPv4；Cloudflare 不在放行集合里；国内网段下载失败时保留旧集合。
+
 ## 验收清单
 
 先在隔离的测试 LAN 验证以下三种状态，勿在用户正在使用的网络上强制退出认证。
@@ -1323,6 +1374,7 @@ curl -sS https://dv-g3b-emudhra.we-have-a-problem.com/                # 必须�
 - [ ] 若做了 DNS 钉住（选做 D）：注入不可达 IP 后能在**下一个探测轮次**（cron 每分钟）内自愈；**单轮全不通不会立刻解绑**（面板显示黄色 `异常`，`n` 递增），旧钉住地址保留直至有可用候选，且只影响该域名
 - [ ] 若做了 DNS 钉住（选做 D）：`cat /etc/edge-dns.pool` 每个域名在 `EDNS_POOL_MIN`–`EDNS_POOL_MAX`（默认 4–16）之间；非法 conf 行由 `campusnet edge-dns --check-config` 带行号报出
 - [ ] 若做了 DNS 钉住（选做 D）：改动前做过 `sysupgrade -b` 备份，并验证过 `sysupgrade -r` 能恢复
+- [ ] 若启用了 netscope（选做 H）：`/usr/libexec/netscope.sh status` 显示 `phase=enforce` 且 7 个 `NS_*` 集合齐全；mangle 里 `NS_ENF_SKIP` 位于 `UA3F` 之前；`NS_ENF_OUT` / `NS_ENF_IN` 有 hashlimit 丢弃规则
 - [ ] **已告知用户**：每天 00:00 会被统一踢下线一次，属正常，脚本 ≤60s 自动重登（若开了夜间静默则要等静默结束）
 - [ ] 若学校属于"认证成功但外网不通"的隐蔽宵禁型：夜间 `cat /tmp/guardian-guard.state` 为 `curfew`、`sh /usr/libexec/net-state.sh -g` 输出 `curfew`，面板横幅写"已认证但外网不通（疑似隐蔽宵禁）"；外网恢复后标记自动清除
 - [ ] 断电重启后以上全部自动恢复
