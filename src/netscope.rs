@@ -1,13 +1,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::unix::io::AsRawFd;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::Duration;
 
+use crate::netstate;
 use crate::util::{look_path, now_unix, run_stdout};
 
 unsafe extern "C" {
@@ -34,8 +35,22 @@ struct Config {
     edge_hosts: String,
     edge_pool: String,
     cn_url: String,
+    cn_backup_urls: Vec<String>,
+    cn6_url: String,
+    cn6_backup_urls: Vec<String>,
     base: String,
     cn_file: String,
+    cn6_file: String,
+    cn_fail_file: String,
+    cn_min_entries: usize,
+    cn6_min_entries: usize,
+    daily_jitter_max: i64,
+    cn_cooldown_min: i64,
+    cn_cooldown_max: i64,
+    cn_deadline_hour: i64,
+    cn_deadline_minute: i64,
+    inet6_file: String,
+    v6_if: String,
     data_dir: String,
     state_dir: String,
     csv: String,
@@ -106,8 +121,24 @@ fn load_config() -> Config {
         edge_hosts: get("NS_EDGE_HOSTS", "/etc/wb-pin.hosts"),
         edge_pool: get("NS_EDGE_POOL", "/etc/wb-pin.pool"),
         cn_url: get("NS_CN_URL", "https://ispip.clang.cn/all_cn.txt"),
+        cn_backup_urls: get("NS_CN_BACKUP_URLS", "https://china-operator-ip.yfgao.com/china.txt https://gaoyifan.github.io/china-operator-ip/china.txt")
+            .split_whitespace().map(|value| value.to_string()).collect(),
+        cn6_url: get("NS_CN6_URL", "https://ispip.clang.cn/all_cn_ipv6.txt"),
+        cn6_backup_urls: get("NS_CN6_BACKUP_URLS", "https://china-operator-ip.yfgao.com/china6.txt https://gaoyifan.github.io/china-operator-ip/china6.txt")
+            .split_whitespace().map(|value| value.to_string()).collect(),
         base: get("NS_BASE", "/etc/netscope"),
         cn_file: get("NS_CN_FILE", "/etc/netscope/cn.txt"),
+        cn6_file: get("NS_CN6_FILE", "/etc/netscope/cn6.txt"),
+        cn_fail_file: get("NS_CN_FAIL_FILE", "/etc/netscope/state/cn.fail_days"),
+        cn_min_entries: get("NS_CN_MIN_ENTRIES", "1000").parse::<usize>().unwrap_or(1000),
+        cn6_min_entries: get("NS_CN6_MIN_ENTRIES", "500").parse::<usize>().unwrap_or(500),
+        daily_jitter_max: get("NS_DAILY_JITTER_MAX", "3600").parse::<i64>().unwrap_or(3600),
+        cn_cooldown_min: get("NS_CN_COOLDOWN_MIN", "60").parse::<i64>().unwrap_or(60),
+        cn_cooldown_max: get("NS_CN_COOLDOWN_MAX", "120").parse::<i64>().unwrap_or(120),
+        cn_deadline_hour: get("NS_CN_DEADLINE_HOUR", "12").parse::<i64>().unwrap_or(12),
+        cn_deadline_minute: get("NS_CN_DEADLINE_MINUTE", "0").parse::<i64>().unwrap_or(0),
+        inet6_file: get("NS_INET6_FILE", "/proc/net/if_inet6"),
+        v6_if: get("NS_V6_IF", ""),
         data_dir: get("NS_DATA_DIR", "/etc/netscope/data"),
         state_dir: get("NS_STATE_DIR", "/etc/netscope/state"),
         csv: get("NS_CSV", "/etc/netscope/data/observe.csv"),
@@ -242,6 +273,97 @@ fn count_valid_entries(path: &str) -> usize {
     fs::read_to_string(path).map(|content| {
         content.lines().filter(|line| is_ipv4_or_cidr(line.trim())).count()
     }).unwrap_or(0)
+}
+
+fn is_ipv6_or_cidr(value: &str) -> bool {
+    let (address, prefix) = if let Some((address, prefix)) = value.split_once('/') {
+        (address, Some(prefix))
+    } else {
+        (value, None)
+    };
+    if !address.contains(':') || !address.chars().all(|character| character.is_ascii_hexdigit() || character == ':') {
+        return false;
+    }
+    match prefix {
+        None => true,
+        Some(prefix_text) => {
+            !prefix_text.is_empty()
+                && prefix_text.bytes().all(|byte| byte.is_ascii_digit())
+                && prefix_text.parse::<u16>().map(|number| (1..=128).contains(&number)).unwrap_or(false)
+        }
+    }
+}
+
+fn valid_ipv6_entries_from_text(content: &str) -> Vec<String> {
+    let mut unique_entries = BTreeSet::new();
+    for line in content.lines() {
+        let cleaned = line.trim();
+        if is_ipv6_or_cidr(cleaned) {
+            unique_entries.insert(cleaned.to_string());
+        }
+    }
+    unique_entries.into_iter().collect()
+}
+
+fn count_valid_ipv6_entries(path: &str) -> usize {
+    fs::read_to_string(path).map(|content| {
+        valid_ipv6_entries_from_text(&content).len()
+    }).unwrap_or(0)
+}
+
+fn public_ipv6_present(content: &str, device_name: &str) -> bool {
+    for line in content.lines() {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if fields.len() < 6 {
+            continue;
+        }
+        let address = fields[0];
+        let scope = fields[3];
+        let device = fields[5];
+        if device != "lo"
+            && (device_name.is_empty() || device == device_name)
+            && scope == "00"
+            && (address.starts_with('2') || address.starts_with('3'))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_public_ipv6(config: &Config) -> bool {
+    let Ok(content) = fs::read_to_string(&config.inet6_file) else { return false; };
+    public_ipv6_present(&content, &config.v6_if)
+}
+
+fn random_between(low: i64, high: i64) -> Option<i64> {
+    if high < low {
+        return None;
+    }
+    let span = (high - low + 1) as u64;
+    let mut file = fs::File::open("/dev/urandom").ok()?;
+    let mut buffer = [0u8; 8];
+    for _ in 0..16 {
+        file.read_exact(&mut buffer).ok()?;
+        let value = u64::from_le_bytes(buffer);
+        let limit = (u64::MAX / span) * span;
+        if value < limit {
+            return Some(low + (value % span) as i64);
+        }
+    }
+    None
+}
+
+fn seconds_since_midnight() -> i64 {
+    let (output, _) = run_stdout("date", &["+%H %M %S"]);
+    let fields: Vec<&str> = output.split_whitespace().collect();
+    if fields.len() < 3 {
+        return 0;
+    }
+    let hour = fields[0].parse::<i64>().unwrap_or(0);
+    let minute = fields[1].parse::<i64>().unwrap_or(0);
+    let second = fields[2].parse::<i64>().unwrap_or(0);
+    hour * 3600 + minute * 60 + second
 }
 
 fn fnv_hash(entries: &[String]) -> String {
@@ -760,45 +882,220 @@ fn cmd_down(config: &Config) -> i32 {
     0
 }
 
+fn download_to_file(url: &str, dest: &str) -> bool {
+    let _ = fs::remove_file(dest);
+    if look_path("curl") {
+        return run_quiet("curl", &["-fsSL", "--connect-timeout", "10", "--max-time", "60", "--retry", "2", url, "-o", dest]);
+    }
+    if look_path("wget") {
+        return run_quiet("wget", &["-q", "-T", "20", "-O", dest, url]);
+    }
+    false
+}
+
+fn download_cn_candidate(config: &Config, url: &str, downloaded_file: &str) -> Option<usize> {
+    if !download_to_file(url, downloaded_file) {
+        log_event(config, &format!("cn: download failed source={}", url));
+        return None;
+    }
+    let entry_count = count_valid_entries(downloaded_file);
+    if entry_count < config.cn_min_entries {
+        log_event(config, &format!("cn: invalid download source={} entries={}", url, entry_count));
+        return None;
+    }
+    Some(entry_count)
+}
+
+fn download_cn6_candidate(config: &Config, url: &str, downloaded_file: &str) -> Option<usize> {
+    if !download_to_file(url, downloaded_file) {
+        log_event(config, &format!("cn6: download failed source={}", url));
+        return None;
+    }
+    let entry_count = count_valid_ipv6_entries(downloaded_file);
+    if entry_count < config.cn6_min_entries {
+        log_event(config, &format!("cn6: invalid download source={} entries={}", url, entry_count));
+        return None;
+    }
+    Some(entry_count)
+}
+
+fn apply_cn_candidate(config: &Config, source_url: &str, downloaded_file: &str, entry_count: usize) -> bool {
+    let temp_target = format!("{}.tmp", config.cn_file);
+    if fs::copy(downloaded_file, &temp_target).is_err() || fs::rename(&temp_target, &config.cn_file).is_err() {
+        log_event(config, &format!("cn: write failed source={}", source_url));
+        return false;
+    }
+    if load_cn_file(config) {
+        let _ = fs::write(format!("{}/cn.updated", config.state_dir), format!("{}\n", now_unix()));
+        log_event(config, &format!("cn: ok source={} entries={}", source_url, entry_count));
+        true
+    } else {
+        log_event(config, &format!("cn: apply failed source={}", source_url));
+        false
+    }
+}
+
+fn apply_cn6_candidate(config: &Config, source_url: &str, downloaded_file: &str, entry_count: usize) -> bool {
+    let temp_target = format!("{}.tmp", config.cn6_file);
+    if fs::copy(downloaded_file, &temp_target).is_err() || fs::rename(&temp_target, &config.cn6_file).is_err() {
+        log_event(config, &format!("cn6: write failed source={}", source_url));
+        return false;
+    }
+    let _ = fs::write(format!("{}/cn6.updated", config.state_dir), format!("{}\n", now_unix()));
+    log_event(config, &format!("cn6: ok source={} entries={}", source_url, entry_count));
+    true
+}
+
+enum UpdateOutcome {
+    Success,
+    AllSourcesFailed,
+    NetworkNotOnline,
+}
+
+fn perform_cn_update(config: &Config) -> UpdateOutcome {
+    let state = netstate::state(-1);
+    if state.state != "online" {
+        log_event(config, &format!("cn: network not online state={} code={}", state.state, state.code));
+        return UpdateOutcome::NetworkNotOnline;
+    }
+    let want_v6 = has_public_ipv6(config);
+    let v6_scope_label = if config.v6_if.is_empty() { "local interfaces" } else { config.v6_if.as_str() };
+    if want_v6 {
+        log_event(config, &format!("cn: public IPv6 detected on {}, will fetch IPv6 list", v6_scope_label));
+    } else {
+        log_event(config, &format!("cn6: no public IPv6 on {}, skipped", v6_scope_label));
+    }
+    let download_file = format!("/tmp/netscope.cn.new.{}", std::process::id());
+    let mut v4_done = false;
+    let mut v4_candidates: Vec<&str> = vec![config.cn_url.as_str()];
+    v4_candidates.extend(config.cn_backup_urls.iter().map(|value| value.as_str()));
+    for candidate_url in &v4_candidates {
+        if let Some(entry_count) = download_cn_candidate(config, candidate_url, &download_file)
+            && apply_cn_candidate(config, candidate_url, &download_file, entry_count)
+        {
+            v4_done = true;
+            break;
+        }
+    }
+    if !v4_done {
+        let cooldown_seconds = random_between(config.cn_cooldown_min, config.cn_cooldown_max)
+            .unwrap_or((config.cn_cooldown_min + config.cn_cooldown_max) / 2);
+        log_event(config, &format!("cn: all sources failed, cooldown={}s then retry primary", cooldown_seconds));
+        thread::sleep(Duration::from_secs(cooldown_seconds.max(0) as u64));
+        let retry_state = netstate::state(-1);
+        if retry_state.state != "online" {
+            log_event(config, &format!("cn: network not online after cooldown state={} code={}", retry_state.state, retry_state.code));
+            let _ = fs::remove_file(&download_file);
+            return UpdateOutcome::NetworkNotOnline;
+        }
+        if let Some(entry_count) = download_cn_candidate(config, &config.cn_url, &download_file)
+            && apply_cn_candidate(config, &config.cn_url, &download_file, entry_count)
+        {
+            v4_done = true;
+        }
+    }
+    let _ = fs::remove_file(&download_file);
+    if !v4_done {
+        log_event(config, "cn: all sources unreachable, skipped today");
+        return UpdateOutcome::AllSourcesFailed;
+    }
+    if want_v6 {
+        let mut v6_done = false;
+        let mut v6_candidates: Vec<&str> = vec![config.cn6_url.as_str()];
+        v6_candidates.extend(config.cn6_backup_urls.iter().map(|value| value.as_str()));
+        for candidate_url in &v6_candidates {
+            if let Some(entry_count) = download_cn6_candidate(config, candidate_url, &download_file)
+                && apply_cn6_candidate(config, candidate_url, &download_file, entry_count)
+            {
+                v6_done = true;
+                break;
+            }
+        }
+        let _ = fs::remove_file(&download_file);
+        if !v6_done {
+            log_event(config, "cn6: all sources failed, old file kept");
+        }
+    }
+    UpdateOutcome::Success
+}
+
+fn clear_cn_fail_days(config: &Config) {
+    let _ = fs::remove_file(&config.cn_fail_file);
+}
+
+fn record_cn_fail_day(config: &Config) -> i64 {
+    let now = now_unix();
+    let mut fail_count: i64 = 1;
+    if let Ok(content) = fs::read_to_string(&config.cn_fail_file) {
+        let fields: Vec<&str> = content.split_whitespace().collect();
+        if fields.len() >= 2 {
+            let last_epoch = fields[0].parse::<i64>().unwrap_or(0);
+            let last_count = fields[1].parse::<i64>().unwrap_or(0);
+            let age = now - last_epoch;
+            if (43200..=129600).contains(&age) {
+                fail_count = last_count + 1;
+            }
+        }
+    }
+    let _ = fs::write(&config.cn_fail_file, format!("{} {}\n", now, fail_count));
+    log_event(config, &format!("daily: all sources unreachable consecutive_days={}", fail_count));
+    fail_count
+}
+
 fn cmd_update_cn(config: &Config) -> i32 {
     ensure_dirs(config);
     let Some(_guard) = LockGuard::acquire(&config.lock, 15) else {
         log_event(config, "update-cn: lock timeout");
         return 1;
     };
-    let download_file = format!("/tmp/netscope.cn.new.{}", std::process::id());
-    let mut download_ok = false;
-    if look_path("curl") {
-        download_ok = run_quiet(
-            "curl",
-            &["-fsSL", "--connect-timeout", "10", "--max-time", "60", "--retry", "2", &config.cn_url, "-o", &download_file],
-        );
-    } else if look_path("wget") {
-        download_ok = run_quiet("wget", &["-q", "-T", "20", "-O", &download_file, &config.cn_url]);
+    match perform_cn_update(config) {
+        UpdateOutcome::Success => { clear_cn_fail_days(config); 0 }
+        UpdateOutcome::AllSourcesFailed => 1,
+        UpdateOutcome::NetworkNotOnline => 2,
     }
-    if !download_ok {
-        log_event(config, "update-cn: download failed");
-        let _ = fs::remove_file(&download_file);
+}
+
+fn cmd_daily(config: &Config) -> i32 {
+    ensure_dirs(config);
+    let jitter_seconds = random_between(0, config.daily_jitter_max).unwrap_or(config.daily_jitter_max / 2);
+    if jitter_seconds > 0 {
+        log_event(config, &format!("daily: jitter={}s", jitter_seconds));
+        thread::sleep(Duration::from_secs(jitter_seconds as u64));
+    }
+    let deadline_seconds = config.cn_deadline_hour * 3600 + config.cn_deadline_minute * 60;
+    loop {
+        let state = netstate::state(-1);
+        if state.state == "online" {
+            break;
+        }
+        let now_seconds = seconds_since_midnight();
+        if now_seconds >= deadline_seconds {
+            log_event(config, &format!("daily: skipped, network state={} code={} not online by deadline", state.state, state.code));
+            return 0;
+        }
+        let remaining_seconds = deadline_seconds - now_seconds;
+        let sleep_seconds = remaining_seconds.clamp(1, 1800);
+        log_event(config, &format!("daily: waiting for network state={} code={} sleep={}s", state.state, state.code, sleep_seconds));
+        thread::sleep(Duration::from_secs(sleep_seconds as u64));
+    }
+    let Some(_guard) = LockGuard::acquire(&config.lock, 15) else {
+        log_event(config, "daily: lock timeout");
         return 1;
-    }
-    let entry_count = count_valid_entries(&download_file);
-    if entry_count < 1000 {
-        log_event(config, &format!("update-cn: invalid download entries={}", entry_count));
-        let _ = fs::remove_file(&download_file);
-        return 1;
-    }
-    let temp_target = format!("{}.tmp", config.cn_file);
-    if fs::copy(&download_file, &temp_target).is_ok() {
-        let _ = fs::rename(&temp_target, &config.cn_file);
-    }
-    let _ = fs::remove_file(&download_file);
-    if load_cn_file(config) {
-        let _ = fs::write(format!("{}/cn.updated", config.state_dir), format!("{}\n", now_unix()));
-        log_event(config, &format!("update-cn: ok entries={}", entry_count));
-        0
-    } else {
-        log_event(config, "update-cn: apply failed");
-        1
+    };
+    match perform_cn_update(config) {
+        UpdateOutcome::Success => {
+            clear_cn_fail_days(config);
+            log_event(config, "daily: update ok");
+            0
+        }
+        UpdateOutcome::AllSourcesFailed => {
+            record_cn_fail_day(config);
+            1
+        }
+        UpdateOutcome::NetworkNotOnline => {
+            log_event(config, "daily: skipped, network went offline before update");
+            0
+        }
     }
 }
 
@@ -1052,7 +1349,7 @@ fn cmd_status(config: &Config) -> i32 {
 }
 
 fn usage_text() -> &'static str {
-    "usage: netscope {sync|tick|observe|enforce|off|down|update-cn|status}"
+    "usage: netscope {sync|tick|observe|enforce|off|down|daily|update-cn|status}"
 }
 
 pub(crate) fn main_entry(args: &[String]) -> i32 {
@@ -1072,6 +1369,7 @@ pub(crate) fn main_entry(args: &[String]) -> i32 {
         "enforce" => cmd_set_phase(&config, "enforce"),
         "off" => cmd_set_phase(&config, "off"),
         "down" => cmd_down(&config),
+        "daily" => cmd_daily(&config),
         "update-cn" => cmd_update_cn(&config),
         "status" => cmd_status(&config),
         other => {
@@ -1116,5 +1414,32 @@ mod tests {
         let second = vec!["1.1.1.1".to_string(), "2.2.2.2".to_string()];
         assert_eq!(fnv_hash(&first), fnv_hash(&second));
         assert_ne!(fnv_hash(&first), fnv_hash(&["1.1.1.1".to_string()]));
+    }
+
+    #[test]
+    fn validates_ipv6_and_cidr_entries() {
+        assert!(is_ipv6_or_cidr("2001:250::/30"));
+        assert!(is_ipv6_or_cidr("240e::/20"));
+        assert!(!is_ipv6_or_cidr("240e::/129"));
+        assert!(!is_ipv6_or_cidr("1.2.3.0/24"));
+        let entries = valid_ipv6_entries_from_text("2001:250::/30\n2001:250::/30\nbad\n240e::/20\n");
+        assert_eq!(entries, vec!["2001:250::/30".to_string(), "240e::/20".to_string()]);
+    }
+
+    #[test]
+    fn detects_only_public_ipv6_on_configured_interface() {
+        let sample = "\
+fe800000000000000000000000000001 02 40 20 80 eth0
+fdbdfdbdfdbdfdbdffffffff00008a48 02 80 00 82 eth0
+00000000000000000000000000000001 01 80 10 80 lo
+240e01230102030405060708090a0b0c 05 40 00 80 br-campus
+";
+        assert!(public_ipv6_present(sample, "br-campus"));
+        assert!(public_ipv6_present(sample, ""));
+        assert!(!public_ipv6_present(sample, "eth0"));
+        assert!(!public_ipv6_present(sample, "lo"));
+        assert!(!public_ipv6_present("", ""));
+        let ula_only = "fdbdfdbdfdbdfdbdffffffff00008a48 02 80 00 82 br-lan\nfe800000000000000000000000000001 02 40 20 80 br-campus\n";
+        assert!(!public_ipv6_present(ula_only, ""));
     }
 }

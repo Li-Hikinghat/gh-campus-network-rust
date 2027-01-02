@@ -58,7 +58,7 @@ description: 在 OpenWrt/ImmortalWrt 上为校园网做自动认证与防共享�
 | `connect.rom.miui.com` / `connectivitycheck.platform.hicloud.com` 的 `generate_204` | 判认证是否真的通了（只认 204）                                                        | HTTP                              | `campus-drcom.sh`、`net-guardian.sh`、`wan-probe.sh`、`diag-log.sh` |
 | 自己在 `edge-dns.conf` 里列出的目标站点                                             | 只判可达性                                                                            | HTTPS HEAD，必要时前 1 KB         | `edge-dns.sh`                                                                            |
 | `ua-check.stagoh.com`（UA3F 项目自带的检测页，可改 `GUARDIAN_GATE_FUNC_URL`）       | 确认 UA 改写真的生效                                                                  | HTTP                              | `net-guardian.sh`                                                                       |
-| `ispip.clang.cn` 的 `all_cn.txt`                                                    | 下载国内 IPv4 网段清单（netscope 每日更新）                                           | HTTPS                             | `netscope`                                                                               |
+| `ispip.clang.cn`（及备用镜像站）的 `all_cn.txt` / `all_cn_ipv6.txt`                | 下载国内 IPv4 / IPv6 网段清单（netscope 每日更新）                                   | HTTPS                             | `netscope`                                                                               |
 
 **明确不做**：不做端口扫描 / 爆破 / 漏洞利用 / DoS；不下载、不解析、不存储业务内容（探测只取响应头，必要时前 1 KB）；不采集、不上传任何用户数据（诊断只落本机 `/tmp` 与 `/www/monitor/`，不出网）；不绕过计费策略；不涉及任何第三方非法连接与请求。
 
@@ -1311,7 +1311,7 @@ cp scripts/netscope.env.example /etc/netscope.env && chmod 644 /etc/netscope.env
 mkdir -p /etc/netscope/data /etc/netscope/state
 
 # 2) 按现场填写白名单（NS_WL_IPS / NS_WL_HOSTNAMES，主机名与 /tmp/dhcp.leases 第 4 列一致）
-#    首次拉取国内网段（也可在部署前把清单放到 /etc/netscope/cn.txt）
+#    首次拉取国内网段（也可在部署前把清单放到 /etc/netscope/cn.txt）；需外网在线才会下载
 /usr/libexec/netscope.sh update-cn
 
 # 3) 选模式：enforce = 限速；observe = 只统计；off = 关闭
@@ -1328,9 +1328,11 @@ uci commit firewall
 /etc/init.d/netscope enable
 ( crontab -l 2>/dev/null | grep -v '/usr/libexec/netscope\.sh'
   echo '* * * * * /usr/libexec/netscope.sh tick'
-  echo '17 4 * * * /usr/libexec/netscope.sh update-cn' ) | crontab -
+  echo '47 3 * * * /usr/libexec/netscope.sh daily' ) | crontab -
 /etc/init.d/cron restart
 ```
+
+**每日更新**：`daily` 由 cron 在 03:47 启动，先随机等待 0–3600 秒，实际执行落在 03:47–04:47（围绕 04:17 抖动 ±30 分钟）。下载前先读取外网状态码，只有 `online`（退出码 0）才进入下载；否则每 30 分钟重读一次，最晚到 12:00，仍不通就跳过当天。外网通后按“主站 → 大陆备用站 → 境外备用站”顺序下载 IPv4 清单，全部不可达时冷却 60–120 秒再重试主站一次，仍失败则跳过当天并保留现有清单；连续三天全部地址不可达时，面板时间后面显示红色小字提示人工检查。下载前只在本地读取地址表判断有没有公网 IPv6 地址（不发外部探测），有则一并下载国内 IPv6 清单到 `/etc/netscope/cn6.txt`（只保存，不参与 IPv4 限速规则）。
 
 **验证**：
 
@@ -1344,7 +1346,7 @@ ls -l /proc/net/ipt_hashlimit/                   # 存在 NS_IN、NS_OUT
 tail -3 /etc/netscope/data/observe.csv | cut -d, -f1-11
 ```
 
-`campusnet netscope` 与 `/usr/libexec/netscope.sh` 等价；配置从 `/etc/netscope.env` 读取（只解析 `NS_*` 键值，不执行 shell）。**运维**：`/usr/libexec/netscope.sh off` 临时关闭限速；`enforce` 重新开启；改完 `/etc/netscope.env` 执行 `sync`；`tick` 每分钟同步集合与写 CSV。白名单手机按 DHCP 主机名匹配，随机 MAC 导致主机名变化时需把新主机名加入 `NS_WL_HOSTNAMES` 并 `sync`。**注意**：仅 IPv4；Cloudflare 不在放行集合里；国内网段下载失败时保留旧集合。
+`campusnet netscope` 与 `/usr/libexec/netscope.sh` 等价；配置从 `/etc/netscope.env` 读取（只解析 `NS_*` 键值，不执行 shell）。**运维**：`/usr/libexec/netscope.sh off` 临时关闭限速；`enforce` 重新开启；改完 `/etc/netscope.env` 执行 `sync`；`tick` 每分钟同步集合与写 CSV；`daily` 按上面的节奏每日更新（手动 `update-cn` 仅在当前外网在线时立即下载）。白名单手机按 DHCP 主机名匹配，随机 MAC 导致主机名变化时需把新主机名加入 `NS_WL_HOSTNAMES` 并 `sync`。**注意**：限速规则仅 IPv4；Cloudflare 不在放行集合里；下载失败时保留旧的 `cn.txt` / `cn6.txt`；国内与境外备用源的地址与开关都在 `/etc/netscope.env`。
 
 ## 验收清单
 
@@ -1375,6 +1377,7 @@ tail -3 /etc/netscope/data/observe.csv | cut -d, -f1-11
 - [ ] 若做了 DNS 钉住（选做 D）：`cat /etc/edge-dns.pool` 每个域名在 `EDNS_POOL_MIN`–`EDNS_POOL_MAX`（默认 4–16）之间；非法 conf 行由 `campusnet edge-dns --check-config` 带行号报出
 - [ ] 若做了 DNS 钉住（选做 D）：改动前做过 `sysupgrade -b` 备份，并验证过 `sysupgrade -r` 能恢复
 - [ ] 若启用了 netscope（选做 H）：`/usr/libexec/netscope.sh status` 显示 `phase=enforce` 且 7 个 `NS_*` 集合齐全；mangle 里 `NS_ENF_SKIP` 位于 `UA3F` 之前；`NS_ENF_OUT` / `NS_ENF_IN` 有 hashlimit 丢弃规则
+- [ ] 若启用了 netscope（选做 H）：`crontab -l | grep netscope` 有每分钟 `tick` 与 03:47 的 `daily`；`/etc/netscope/state/cn.fail_days` 不存在或最后一项小于 3；检测到公网 IPv6 时 `ls -l /etc/netscope/cn6.txt` 存在
 - [ ] **已告知用户**：每天 00:00 会被统一踢下线一次，属正常，脚本 ≤60s 自动重登（若开了夜间静默则要等静默结束）
 - [ ] 若学校属于"认证成功但外网不通"的隐蔽宵禁型：夜间 `cat /tmp/guardian-guard.state` 为 `curfew`、`sh /usr/libexec/net-state.sh -g` 输出 `curfew`，面板横幅写"已认证但外网不通（疑似隐蔽宵禁）"；外网恢复后标记自动清除
 - [ ] 断电重启后以上全部自动恢复
