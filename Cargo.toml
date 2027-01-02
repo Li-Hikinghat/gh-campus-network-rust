@@ -7,6 +7,10 @@ edition = "2024"
 name = "campusnet"
 path = "src/main.rs"
 
+[[bin]]
+name = "campusnet-privacy"
+path = "src/bin/campusnet-privacy.rs"
+
 [profile.release]
 opt-level = 3
 debug = 1

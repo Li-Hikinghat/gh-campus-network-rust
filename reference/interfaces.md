@@ -38,6 +38,7 @@
 - `campusnet install` 的账号输出统一为 `mask_id`（首字符 + `***`），密码任何形式都不回显；VLAN、`acip`、`acname` 等按现场约定可回显。
 - `campusnet privacy-audit [--verbose] [--quiet] [--history] [ROOT]`：越界参数退出 64，帮助退出 0；默认只输出 `文件:行 [标签]`，`--verbose` 才显示原值与来源行；根目录优先级为位置参数 > `PRIVACY_ROOT` > 当前目录；`--history` 同时扫描 `git log --all -p` 与历史中的二进制 blob。扫描覆盖手机号（含分隔符与 `+86`）、18/15 位身份证号、MAC（`:`、`-` 与点分，放行 `AA-BB-CC-DD-EE-FF` 等占位写法）、内网 IPv4/IPv6、本地用户目录、邮箱、密钥赋值（含引号与下划线前缀键名）、访问令牌与私钥；不按扩展名或 `tools/` 跳过文件，支持 UTF-16 文本。允许清单从 `<ROOT>/tools/privacy-allowlist.txt` 读取并带内置基线。有命中退出 1。
 - `campusnet privacy-check [--staged] [--verbose]`：默认只输出 `文件:行 [黑名单]`（二进制 blob 为 `blob:<短哈希> [黑名单]`）不回显内容；`--verbose` 才显示命中行；未知参数退出 64；`PRIVACY_ROOT` 指定仓库根；黑名单匹配大小写不敏感并兼容 CRLF，暂存区与历史中的二进制 blob 也会单独扫描；`PRIVACY_REQUIRE_TERMS=1` 时缺少或空 `.privacy-terms` 直接失败退出 1，未设置时本地保持 `SKIP` 退出 0。
+- 独立跨平台程序 `campusnet-privacy`（`src/bin/campusnet-privacy.rs`，复用 `src/privacy.rs`，仅依赖标准库）：支持 `campusnet-privacy privacy-audit [--verbose] [--quiet] [--history] [ROOT]` 与 `campusnet-privacy privacy-check [--staged] [--verbose]`，参数、环境变量、退出码与默认不回显口径和 `campusnet` 同名子命令一致；未知命令退出 64。
 - `campusnet lan-gate` 无参数视为参数错误退出 64；`webui` 未知页面退出 64；`boot-order` 只接受空参数或 `--dry-run`，其余退出 64。
 
 ## 4. 布尔开关语义
@@ -60,7 +61,7 @@
 - 只隐藏**账户名与密码**：安装输出、日志、安装摘要、认证留档与黑匣子快照都使用 `mask_id` 或凭据擦除，不出现完整账号/密码。
 - VLAN、`acip`、`acname`、校园内网 IP、`gwmac` 等拓扑字段允许回显，黑匣子允许记录；`JSESSIONID` 仍按凭据擦除以免会话被盗用。
 - 隐私工具默认不回显命中值，只有显式 `--verbose` 才显示原值。本地黑名单 `.privacy-terms` 永不提交，CI 中按 `PRIVACY_REQUIRE_TERMS=1` fail-closed。`campusnet privacy-audit . --history` 与 `privacy-check` 同时覆盖工作树、暂存区、完整历史和其中的二进制 blob。
-- CI 同时运行两套隐私检查：`.github/workflows/privacy.yml` 固定从旧提交取出旧版工具继续作为必需拦截项（旧版工作树审计、历史泛化模式扫描与旧版自检）；`.github/workflows/privacy-observe.yml` 运行新版 `campusnet privacy-audit . --history` 与新版自检，只输出结果和步骤摘要、不阻止合并。
+- CI 同时运行两套隐私检查：`.github/workflows/privacy.yml` 固定从旧提交取出旧版工具继续作为必需拦截项（旧版工作树审计、历史泛化模式扫描与旧版自检）；`.github/workflows/privacy-observe.yml` 构建并运行共享的 `campusnet-privacy` 新版审计（含历史）与自检，只输出结果和步骤摘要、不阻止合并，并把审计输出和运行信息保存为 `privacy-observe-result` artifact（保留 90 天）。
 
 ## 7. 手工步骤
 

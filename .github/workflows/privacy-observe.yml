@@ -32,14 +32,20 @@ jobs:
           rustup default stable
           rustc --version
 
-      - name: 构建新版审计工具
-        run: cargo build --release --locked
+      - name: 构建共享的跨平台隐私检查程序
+        run: cargo build --release --locked --bin campusnet-privacy
+
+      - name: 记录运行信息
+        run: |
+          printf 'repo=%s\nrun_id=%s\nrun_url=%s\nsha=%s\nref=%s\nworkflow=%s\ntime_utc=%s\n' \
+            "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+            "$GITHUB_SHA" "$GITHUB_REF" "$GITHUB_WORKFLOW" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$RUNNER_TEMP/privacy-new.meta"
 
       - name: 新版隐私审计（含历史，只观察，不拦截）
         continue-on-error: true
         run: |
           set +e
-          ./target/release/campusnet privacy-audit . --history > "$RUNNER_TEMP/privacy-new.out" 2>&1
+          ./target/release/campusnet-privacy privacy-audit . --history > "$RUNNER_TEMP/privacy-new.out" 2>&1
           rc=$?
           cat "$RUNNER_TEMP/privacy-new.out"
           {
@@ -64,7 +70,7 @@ jobs:
         continue-on-error: true
         run: |
           set -eu
-          BIN="$PWD/target/release/campusnet"
+          BIN="$PWD/target/release/campusnet-privacy"
           TMP=$(mktemp -d)
           cd "$TMP"
           git init -q
@@ -103,3 +109,14 @@ jobs:
             exit 1
           fi
           echo "ok: 新版隐私检查自检通过"
+
+      - name: 保存观察结果
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: privacy-observe-result
+          path: |
+            ${{ runner.temp }}/privacy-new.out
+            ${{ runner.temp }}/privacy-new.meta
+          retention-days: 90
+          if-no-files-found: warn

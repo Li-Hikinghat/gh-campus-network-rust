@@ -19,10 +19,11 @@ campus-network-rust/
 │   ├── CODEOWNERS                 # 隐私门禁相关文件（.github、tools/privacy-*、src/privacy.rs）的所有者
 │   └── workflows/
 │       ├── privacy.yml            # 旧版隐私检查（继续作为必需拦截项）
-│       ├── privacy-observe.yml    # 新版自研隐私检查（只观察，不拦截）
+│       ├── privacy-observe.yml    # 新版自研隐私检查（共享 Rust 程序，只观察，不拦截，上传结果 artifact）
 │       └── checks.yml             # Rust 检查（最新稳定版；build / test / clippy 阻塞，env 示例与 CLI 自检，fmt 仅提示）
 ├── src/                           # 全部 Rust 源码；campusnet <子命令> 入口在 main.rs
 │   ├── main.rs                    # 入口与子命令分发（也按 argv[0] 兼容旧脚本名）
+│   ├── bin/campusnet-privacy.rs   # 独立跨平台隐私检查程序入口（与 campusnet 共用 src/privacy.rs）
 │   ├── util.rs                    # 公共函数：命令执行、UCI、IP/路由、心跳、真随机区间（拒绝采样）
 │   ├── installer.rs               # install / install-monitor：装二进制、生成兼容包装与配置
 │   ├── openwrt.rs                 # 兼容包装、init 脚本与 fw3 钩子（*.dsh）的内容
