@@ -257,7 +257,9 @@ pub(crate) fn jump() -> i32 {
 struct Collector { out: String, lan_if: String, wan_if: String, share: String, dev: String,
     phys_if: String, r24_if: String, r5_if: String, pin: String, nap: u64,
     cnt: u64, disk: String, sharej: String, emmc: String, health: String, has_disk: bool,
-    clients: String,
+    clients: String, switch_dev: String, wired: String,
+    wired_prev_rx: Option<f64>, wired_prev_tx: Option<f64>, wired_prev_time: Option<f64>,
+    wired_rx_rate: f64, wired_tx_rate: f64,
     p_total: f64, p_idle: f64, p_now: f64, p_wr: f64, p_wt: f64, p_lr: f64, p_lt: f64,
     p_dr: f64, p_dw: f64, p_pr: f64, p_pt: f64, p24r: f64, p24t: f64, p5r: f64, p5t: f64,
     s_rx: f64, s_tx: f64 }
@@ -320,6 +322,48 @@ fn clients_json(r5_if: &str, r24_if: &str) -> String {
     format!("{{\"w5\":{},\"w24\":{}}}", w5, w24)
 }
 
+// ---- 有线端口（纯物理 LAN 口）累计字节 ----
+// 从 swconfig 的 VLAN 端口列表里去掉带 t 的 CPU 口，再合计各物理口的 MIB 字节计数。
+// RxByte 是客户端发来（上行），TxByte 是发给客户端（下行）。
+fn parse_vlan_ports(text: &str) -> Vec<String> {
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("ports:") {
+            return rest.split_whitespace()
+                .filter(|port| !port.ends_with('t'))
+                .map(|port| port.to_string())
+                .collect();
+        }
+    }
+    Vec::new()
+}
+
+fn parse_port_mib(text: &str, wanted_ports: &[String]) -> Option<(u64, u64)> {
+    let mut current_port = String::new();
+    let mut rx_sum: u64 = 0;
+    let mut tx_sum: u64 = 0;
+    let mut matched = false;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("Port ")
+            && let Some(port_num) = rest.strip_suffix(':')
+        {
+            current_port = port_num.trim().to_string();
+            continue;
+        }
+        if current_port.is_empty() || !wanted_ports.iter().any(|port| port == &current_port) {
+            continue;
+        }
+        let Some((key, value)) = trimmed.split_once(':') else { continue; };
+        match key.trim() {
+            "RxByte" => { rx_sum += value.trim().parse::<u64>().unwrap_or(0); matched = true; }
+            "TxByte" => { tx_sum += value.trim().parse::<u64>().unwrap_or(0); matched = true; }
+            _ => {}
+        }
+    }
+    if matched { Some((rx_sum, tx_sum)) } else { None }
+}
+
 impl Collector {
     fn new() -> Self {
         Collector { out: env_or("MONITOR_OUT", "/tmp/monitor.json"),
@@ -330,10 +374,34 @@ impl Collector {
             disk: "{\"root\":{\"used\":0,\"total\":1,\"pct\":0},\"tmp\":{\"used\":0,\"total\":1,\"pct\":0}}".into(),
             sharej: "{\"used\":0,\"total\":1,\"avail\":0,\"pct\":0}".into(),
             emmc: "{\"life\":\"-\",\"eol\":\"-\"}".into(), health: health_json(), has_disk: false,
-            clients: "null".into(),
+            clients: "null".into(), switch_dev: env_or("SWITCH_DEV", "switch0"), wired: "null".into(),
+            wired_prev_rx: None, wired_prev_tx: None, wired_prev_time: None,
+            wired_rx_rate: 0.0, wired_tx_rate: 0.0,
             p_total: 0.0, p_idle: 0.0, p_now: 0.0, p_wr: 0.0, p_wt: 0.0, p_lr: 0.0, p_lt: 0.0,
             p_dr: 0.0, p_dw: 0.0, p_pr: 0.0, p_pt: 0.0, p24r: 0.0, p24t: 0.0, p5r: 0.0, p5t: 0.0,
             s_rx: 0.0, s_tx: 0.0 }
+    }
+    fn wired_sample(&self) -> Option<(f64, f64)> {
+        let entries = fs::read_dir(format!("/sys/class/net/{}/brif", self.lan_if)).ok()?;
+        let mut vlan_id: Option<String> = None;
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if let Some((_, vlan)) = name.rsplit_once('.')
+                && !vlan.is_empty()
+            {
+                vlan_id = Some(vlan.to_string());
+                break;
+            }
+        }
+        let vlan_id = vlan_id?;
+        let (vlan_out, vlan_ok) = run_stdout("swconfig", &["dev", &self.switch_dev, "vlan", &vlan_id, "show"]);
+        if !vlan_ok { return None; }
+        let wanted_ports = parse_vlan_ports(&vlan_out);
+        if wanted_ports.is_empty() { return None; }
+        let (mib_out, mib_ok) = run_stdout("swconfig", &["dev", &self.switch_dev, "show"]);
+        if !mib_ok { return None; }
+        let (rx_total, tx_total) = parse_port_mib(&mib_out, &wanted_ports)?;
+        Some((rx_total as f64, tx_total as f64))
     }
     fn df_used_total(path: &str) -> Option<(f64, f64, f64)> {
         let (out, ok) = run_stdout("df", &["-k", path]);
@@ -367,12 +435,28 @@ impl Collector {
         } else {
             self.sharej = "{\"used\":0,\"total\":1,\"avail\":0,\"pct\":0}".into();
         }
-        // 外置盘：块设备存在，或 SHARE_DIR 挂在非根文件系统上；两者都没有就不显示硬盘卡。
+        // 外置盘：块设备存在，或 SHARE_DIR 挂在非根文件系统上；两者都没有时面板改用有线端口卡片。
         self.has_disk = exists(&format!("/sys/block/{}", self.dev)) || share_usage.is_some();
         let base = format!("/sys/block/{}/device", self.dev);
         if let Ok(life) = read_trim(&format!("{}/life_time", base)) {
             let eol = read_trim(&format!("{}/pre_eol_info", base)).unwrap_or_default();
             self.emmc = format!("{{\"life\":\"{}\",\"eol\":\"{}\"}}", life, eol);
+        }
+        // 没有外置盘时读交换芯片物理 LAN 口的累计字节，10 秒算一次平均速率，中间沿用上一次的值。
+        if !self.has_disk
+            && let Some((rx_total, tx_total)) = self.wired_sample()
+        {
+            let sample_time = uptime_float().unwrap_or(0.0);
+            if let (Some(prev_rx), Some(prev_tx), Some(prev_time)) =
+                (self.wired_prev_rx, self.wired_prev_tx, self.wired_prev_time) {
+                let elapsed = if sample_time > prev_time { sample_time - prev_time } else { 1.0 };
+                self.wired_rx_rate = if rx_total >= prev_rx { (rx_total - prev_rx) / elapsed } else { 0.0 };
+                self.wired_tx_rate = if tx_total >= prev_tx { (tx_total - prev_tx) / elapsed } else { 0.0 };
+            }
+            self.wired_prev_rx = Some(rx_total);
+            self.wired_prev_tx = Some(tx_total);
+            self.wired_prev_time = Some(sample_time);
+            self.wired = format!("{{\"rx\":{:.0},\"tx\":{:.0}}}", self.wired_rx_rate, self.wired_tx_rate);
         }
         // 刷新共享 netstate 缓存，并把结果落到 /tmp/monitor.ns.json 供面板/健康检查读取。
         let st = netstate::state(-1);
@@ -452,10 +536,10 @@ impl Collector {
         let used = mt - ma;
         self.s_rx = (self.s_rx + rx * dt).trunc(); self.s_tx = (self.s_tx + tx * dt).trunc();
         let plist = self.pin_list();
-        let out = format!("{{\"t\":{},\"up\":{:.0},\"cpu\":{{\"usage\":{:.1},\"temp\":{:.1},\"load\":[{},{},{}]}},\"mem\":{{\"total\":{:.0},\"avail\":{:.0},\"used\":{:.0},\"pct\":{:.1}}},\"disk\":{},\"share\":{},\"net\":{{\"wan\":{{\"rx\":{:.0},\"tx\":{:.0},\"rx_total\":{:.0},\"tx_total\":{:.0}}},\"lan\":{{\"rx\":{:.0},\"tx\":{:.0},\"rx_total\":{:.0},\"tx_total\":{:.0}}},\"s_rx\":{:.0},\"s_tx\":{:.0}}},\"phys\":{{\"rx\":{:.0},\"tx\":{:.0}}},\"wifi\":{{\"r24\":{{\"rx\":{:.0},\"tx\":{:.0}}},\"r5\":{{\"rx\":{:.0},\"tx\":{:.0}}}}},\"conn\":{{\"n\":{:.0},\"max\":{:.0}}},\"dio\":{{\"r\":{:.0},\"w\":{:.0},\"r_total\":{:.0},\"w_total\":{:.0}}},\"has_disk\":{},\"emmc\":{},\"clients\":{},\"pin\":[{}],\"health\":{}}}",
+        let out = format!("{{\"t\":{},\"up\":{:.0},\"cpu\":{{\"usage\":{:.1},\"temp\":{:.1},\"load\":[{},{},{}]}},\"mem\":{{\"total\":{:.0},\"avail\":{:.0},\"used\":{:.0},\"pct\":{:.1}}},\"disk\":{},\"share\":{},\"net\":{{\"wan\":{{\"rx\":{:.0},\"tx\":{:.0},\"rx_total\":{:.0},\"tx_total\":{:.0}}},\"lan\":{{\"rx\":{:.0},\"tx\":{:.0},\"rx_total\":{:.0},\"tx_total\":{:.0}}},\"s_rx\":{:.0},\"s_tx\":{:.0}}},\"phys\":{{\"rx\":{:.0},\"tx\":{:.0}}},\"wifi\":{{\"r24\":{{\"rx\":{:.0},\"tx\":{:.0}}},\"r5\":{{\"rx\":{:.0},\"tx\":{:.0}}}}},\"conn\":{{\"n\":{:.0},\"max\":{:.0}}},\"dio\":{{\"r\":{:.0},\"w\":{:.0},\"r_total\":{:.0},\"w_total\":{:.0}}},\"has_disk\":{},\"wired\":{},\"emmc\":{},\"clients\":{},\"pin\":[{}],\"health\":{}}}",
             now_unix(), nowf, usage, temp, lav[0], lav[1], lav[2], mt, ma, used, if mt > 0.0 { 100.0 * used / mt } else { 0.0 },
             self.disk, self.sharej, rx, tx, wr, wt, lrx, ltx, lr, lt, self.s_rx, self.s_tx, prx, ptx, arx, atx, brx, btx,
-            conn, cmax, dir, diw, drd, dwr, self.has_disk, self.emmc, self.clients, plist, self.health);
+            conn, cmax, dir, diw, drd, dwr, self.has_disk, self.wired, self.emmc, self.clients, plist, self.health);
         if write_atomic(&self.out, &format!("{}\n", out), 0o644).is_err()
             && log_gate("/tmp/monitor.write-fail.stamp", "fail", 600) {
                 log_msg("monitor", "warn", "monitor.write_failed", &format!("写入 {} 失败", self.out));
@@ -534,5 +618,28 @@ aa:bb:cc:dd:ee:02  -65 dBm / unknown (SNR -65)  0 ms ago
         let sample = "aa:bb:cc:dd:ee:03  -45 dBm / unknown (SNR -45)  13000 ms ago\n";
         assert_eq!(parse_assoclist(sample), "[{\"tx\":-1,\"rx\":-1}]");
         assert_eq!(parse_assoclist(""), "[]");
+    }
+
+    #[test]
+    fn swconfig_vlan_and_mib_parse() {
+        let vlan = "VLAN 1:\n\tvid: 1\n\tports: 1 2 3 4 6t\n";
+        assert_eq!(parse_vlan_ports(vlan), vec!["1", "2", "3", "4"]);
+        let mib = "\
+Port 0:
+\tTxByte     : 100
+\tRxByte     : 200
+Port 1:
+\tTxByte     : 10
+\tRxByte     : 20
+Port 2:
+\tTxByte     : 5
+\tRxByte     : 7
+Port 6:
+\tTxByte     : 1000
+\tRxByte     : 2000
+";
+        let wanted_ports: Vec<String> = vec!["1".into(), "2".into(), "3".into(), "4".into()];
+        assert_eq!(parse_port_mib(mib, &wanted_ports), Some((27, 15)));
+        assert_eq!(parse_port_mib("", &wanted_ports), None);
     }
 }
