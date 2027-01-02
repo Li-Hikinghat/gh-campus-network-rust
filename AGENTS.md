@@ -79,7 +79,7 @@ cat > .privacy-terms <<'EOF'
 EOF
 
 # 提交前跑这两条，必须全过
-./target/release/campusnet privacy-audit --quiet .   # 期望 CLEAN
+./target/release/campusnet privacy-audit --quiet .   # 期望 CLEAN（加 --history 同时扫提交历史与二进制 blob）
 ./target/release/campusnet privacy-check            # 期望 OK（同时扫暂存区和全部历史）
 ```
 

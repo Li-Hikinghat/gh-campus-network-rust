@@ -19,6 +19,10 @@ concurrency:
   group: privacy-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  # 旧版规则固定从该提交取出，继续作为必需拦截项；新版规则由 privacy-observe.yml 只观察不拦截。
+  OLD_PRIVACY_COMMIT: f4439472234e055d03284d4480bed2005523352a
+
 jobs:
   privacy:
     name: privacy
@@ -28,16 +32,24 @@ jobs:
         with:
           fetch-depth: 0          # 历史扫描需要完整历史
 
-      - name: 构建 Rust 版审计工具
-        run: cargo build --release --locked
+      - name: 构建旧版审计工具（继续作为拦截基线）
+        run: |
+          set -eu
+          OLD_SRC="$RUNNER_TEMP/privacy-old-src"
+          rm -rf "$OLD_SRC"
+          git cat-file -e "$OLD_PRIVACY_COMMIT^{commit}" 2>/dev/null || git fetch --no-tags origin main
+          git worktree add --detach "$OLD_SRC" "$OLD_PRIVACY_COMMIT"
+          cd "$OLD_SRC"
+          cargo build --release --locked
 
-      - name: 工作树模式审计（默认打码，只报文件:行与标签）
-        run: ./target/release/campusnet privacy-audit .
+      - name: 旧版工作树审计（默认打码，只报文件:行与标签）
+        run: |
+          "$RUNNER_TEMP/privacy-old-src/target/release/campusnet" privacy-audit "$GITHUB_WORKSPACE"
 
       - name: 隐私检查自检（缺黑名单 fail-closed、默认不回显命中值）
         run: |
           set -eu
-          BIN="$PWD/target/release/campusnet"
+          BIN="$RUNNER_TEMP/privacy-old-src/target/release/campusnet"
           TMP=$(mktemp -d)
           cd "$TMP"
           git init -q

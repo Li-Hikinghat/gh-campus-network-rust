@@ -1,0 +1,105 @@
+name: privacy-observe
+
+# 新版自研隐私检查：只输出结果与步骤摘要，不阻止合并。
+# 旧版规则仍由 privacy 工作流作为必需状态检查继续拦截；待新版误报率确认后再切换。
+# 日志是公开的，沿用默认输出（只报文件:行与标签，不回显匹配值）。
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: privacy-observe-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  privacy-observe:
+    name: privacy-observe
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0          # 历史扫描需要完整历史
+
+      - name: 安装最新稳定版 Rust
+        run: |
+          rustup update stable
+          rustup default stable
+          rustc --version
+
+      - name: 构建新版审计工具
+        run: cargo build --release --locked
+
+      - name: 新版隐私审计（含历史，只观察，不拦截）
+        continue-on-error: true
+        run: |
+          set +e
+          ./target/release/campusnet privacy-audit . --history > "$RUNNER_TEMP/privacy-new.out" 2>&1
+          rc=$?
+          cat "$RUNNER_TEMP/privacy-new.out"
+          {
+            echo "### 新版隐私审计（只观察，不拦截）"
+            if [ "$rc" -eq 0 ]; then
+              echo "结果：CLEAN"
+            else
+              echo "发现命中或执行异常，退出码 $rc。仅用于观察误报，不阻止合并。"
+              echo ''
+              echo '```'
+              head -200 "$RUNNER_TEMP/privacy-new.out"
+              echo '```'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$rc" -eq 1 ]; then
+            echo "::warning title=新版隐私审计有命中::新版隐私审计返回命中（只观察，不拦截），详见步骤摘要。"
+            exit 0
+          fi
+          exit "$rc"
+
+      - name: 新版隐私检查自检（只观察，不拦截）
+        continue-on-error: true
+        run: |
+          set -eu
+          BIN="$PWD/target/release/campusnet"
+          TMP=$(mktemp -d)
+          cd "$TMP"
+          git init -q
+          git config user.email selftest
+          git config user.name selftest
+          printf 'placeholder\n' > a.txt
+          git add a.txt
+
+          set +e
+          OUT=$(PRIVACY_REQUIRE_TERMS=1 "$BIN" privacy-check --staged 2>&1); RC=$?
+          set -e
+          if [ "$RC" -ne 1 ]; then
+            echo "::error::缺少 .privacy-terms 时 PRIVACY_REQUIRE_TERMS=1 未 fail-closed（rc=$RC）"
+            exit 1
+          fi
+
+          NEEDLE="ci-self-test-value-$$"
+          printf '%s\n' "$NEEDLE" > .privacy-terms
+          printf 'leak %s\n' "$NEEDLE" > a.txt
+          git add a.txt
+
+          set +e
+          OUT=$("$BIN" privacy-check --staged 2>&1); RC=$?
+          set -e
+          if [ "$RC" -ne 1 ]; then
+            echo "::error::暂存区命中黑名单时未返回 1（rc=$RC）"
+            exit 1
+          fi
+          printf '%s\n' "$OUT" | grep -q 'a\.txt:1 \[黑名单\]' || {
+            echo "::error::未按 文件:行 [黑名单] 输出"
+            printf '%s\n' "$OUT"
+            exit 1
+          }
+          if printf '%s\n' "$OUT" | grep -q "$NEEDLE"; then
+            echo "::error::默认输出回显了黑名单命中值"
+            exit 1
+          fi
+          echo "ok: 新版隐私检查自检通过"

@@ -18,7 +18,8 @@ campus-network-rust/
 ├── .github/
 │   ├── CODEOWNERS                 # 隐私门禁相关文件（.github、tools/privacy-*、src/privacy.rs）的所有者
 │   └── workflows/
-│       ├── privacy.yml            # 提交和合并请求的隐私检查（默认打码审计 + fail-closed 不回显自检 + 历史扫描）
+│       ├── privacy.yml            # 旧版隐私检查（继续作为必需拦截项）
+│       ├── privacy-observe.yml    # 新版自研隐私检查（只观察，不拦截）
 │       └── checks.yml             # Rust 检查（最新稳定版；build / test / clippy 阻塞，env 示例与 CLI 自检，fmt 仅提示）
 ├── src/                           # 全部 Rust 源码；campusnet <子命令> 入口在 main.rs
 │   ├── main.rs                    # 入口与子命令分发（也按 argv[0] 兼容旧脚本名）
@@ -38,7 +39,7 @@ campus-network-rust/
 │   ├── netscope.rs                # netscope：境外非白名单限速（观察/限速/关闭，iptables + ipset + hashlimit）
 │   ├── monitor.rs                 # monitor-daemon / monitor-health / monitor-cgi / monitor-jump
 │   ├── ca.rs                      # distrust-ca：按关键字撤销某个 CA（重建 bundle，自动备份）
-│   ├── privacy.rs                 # privacy-audit / privacy-check：隐私自检与本地黑名单扫描
+│   ├── privacy.rs                 # privacy-audit / privacy-check：隐私自检、历史与二进制 blob 扫描、本地黑名单扫描
 │   └── webui.rs                   # 把 assets/ 下的页面编进二进制（campusnet webui 输出）
 ├── assets/
 │   ├── index.html                 # 状态面板首页（内嵌到二进制，install-monitor 写到 /www/monitor/）
@@ -59,7 +60,7 @@ campus-network-rust/
 │   └── netscope.md                # 境外非白名单限速：策略、规则、文件清单、运维与实测数据
 └── tools/
     ├── privacy-patterns.txt       # 隐私检查的匹配规则
-    └── privacy-allowlist.txt      # 允许的「基础设施地址」清单
+    └── privacy-allowlist.txt      # 允许的保留地址、基础设施地址与 Rust 单元测试夹具清单
 ```
 
 安装后路由器上的位置（由 `campusnet install` / `campusnet install-monitor` 生成，均为兼容包装）：
