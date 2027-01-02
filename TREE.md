@@ -58,7 +58,7 @@ campus-network-rust/
 │   ├── logging.md                 # 日志通道、级别、tag/事件、限频、轮转与隐私口径
 │   ├── interfaces.md              # edge-dns.status 契约、CLI 退出码、安装摘要、布尔语义、路径环境变量
 │   ├── edge-dns.md                # DNS 钉住：判定方法、Rust 版评分/池规则、客户端侧坑、故障注入与回滚
-│   └── netscope.md                # 境外非白名单限速：策略、规则、文件清单、运维与实测数据
+│   └── netscope.md                # 境外非白名单限速：策略、规则、文件清单与运维
 └── tools/
     ├── privacy-patterns.txt       # 隐私检查的匹配规则
     └── privacy-allowlist.txt      # 允许的保留地址、基础设施地址与 Rust 单元测试夹具清单

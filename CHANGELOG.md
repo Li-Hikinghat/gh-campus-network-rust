@@ -10,7 +10,7 @@
 
 ### 未发布 - 2027-01-01
 
-- 新增境外非白名单限速（选做 H，netscope）：`campusnet netscope` 支持 `sync` / `tick` / `observe` / `enforce` / `off` / `down` / `update-cn` / `status`。按目的地址把流量分为白名单设备（`NS_WL`，静态 IP 与 DHCP 租约主机名动态匹配）、edge-dns 钉住地址（`NS_EDGE`）、Apple/Microsoft 网段（`NS_BIG3`）、国内 IPv4 网段（`NS_CN`，每日 04:17 更新）、本地网段（`NS_LOCAL`）与“其他境外”；`enforce` 模式仅对“其他境外”进出双向按设备做 10 KB/s（突发 20 KB）令牌桶限速，`observe` 模式只做计数，`off` 只拆规则跳转。mangle `PREROUTING` 在 `UA3F` 之前插入 `NS_ENF_SKIP`，filter `FORWARD` 挂 `NS_ENF_OUT` / `NS_ENF_IN` 并按固定顺序放行后 hashlimit 丢弃超额包；7 个 ipset 集合通过临时集合、条目数校验与 `ipset swap` 原子重建。`campusnet install` 生成兼容包装 `/usr/libexec/netscope.sh`、init 脚本 `/etc/init.d/netscope` 与 fw3 钩子 `/etc/firewall.netscope.dsh`；新增 `scripts/netscope.env.example` 与 `reference/netscope.md`，SKILL 选做 H、README、TREE 同步。实测 7 个集合合计约 176.8 KB 内核内存，`tick` 240–380 ms，部署前后 `MemAvailable` 759.9 → 756–758 MB。
+- 新增境外非白名单限速（选做 H，netscope）：`campusnet netscope` 支持 `sync` / `tick` / `observe` / `enforce` / `off` / `down` / `update-cn` / `status`。按目的地址把流量分为白名单设备（`NS_WL`，静态 IP 与 DHCP 租约主机名动态匹配）、edge-dns 钉住地址（`NS_EDGE`）、Apple/Microsoft 网段（`NS_BIG3`）、国内 IPv4 网段（`NS_CN`，每日 04:17 更新）、本地网段（`NS_LOCAL`）与“其他境外”；`enforce` 模式仅对“其他境外”进出双向按设备做 10 KB/s（突发 20 KB）令牌桶限速，`observe` 模式只做计数，`off` 只拆规则跳转。mangle `PREROUTING` 在 `UA3F` 之前插入 `NS_ENF_SKIP`，filter `FORWARD` 挂 `NS_ENF_OUT` / `NS_ENF_IN` 并按固定顺序放行后 hashlimit 丢弃超额包；7 个 ipset 集合通过临时集合、条目数校验与 `ipset swap` 原子重建。`campusnet install` 生成兼容包装 `/usr/libexec/netscope.sh`、init 脚本 `/etc/init.d/netscope` 与 fw3 钩子 `/etc/firewall.netscope.dsh`；新增 `scripts/netscope.env.example` 与 `reference/netscope.md`，SKILL 选做 H、README、TREE 同步。
 
 ### 1.0.2 - 2026-12-29
 
