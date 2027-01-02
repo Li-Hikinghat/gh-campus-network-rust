@@ -83,7 +83,7 @@ fn find_ts(line: &str) -> Option<String> {
 #[derive(Clone)]
 struct HealthPaths {
     ns_json: String, gate_state: String, guard_state: String, guard_blocked: String,
-    fail_file: String, since_file: String, cred_files: String,
+    fail_file: String, since_file: String, cred_files: String, cn_fail_file: String,
 }
 impl HealthPaths {
     fn from_env() -> Self {
@@ -95,6 +95,7 @@ impl HealthPaths {
             fail_file: env_or("FAIL_FILE", "/tmp/campus-drcom.fail"),
             since_file: env_or("SINCE_FILE", "/tmp/monitor.bad_since"),
             cred_files: env_or("CRED_FILES", "/etc/config/campus-drcom /etc/config/campus-auth-guardian"),
+            cn_fail_file: env_or("CN_FAIL_FILE", "/etc/netscope/state/cn.fail_days"),
         }
     }
 }
@@ -131,6 +132,13 @@ fn health_json_paths(h: &HealthPaths) -> String {
             }
         }
     let cred = cred_problem_files(&h.cred_files);
+    let mut cnnote = String::new();
+    if let Some(data) = read_opt(&h.cn_fail_file) {
+        let days = data.split_whitespace().last().and_then(|value| value.parse::<i64>().ok()).unwrap_or(0);
+        if days >= 3 {
+            cnnote = format!("国内地址清单更新已连续 {} 天全部更新源不可达，请人工检查更新源与网络", days);
+        }
+    }
     let mut level = "ok".to_string(); let mut title = String::new(); let mut detail = String::new();
     if gate == "error" {
         level = "down".into(); title = "无法确认内网阻断规则".into(); detail = "请先断开校园出口，再检查防火墙和依赖。".into();
@@ -203,8 +211,8 @@ fn health_json_paths(h: &HealthPaths) -> String {
         if v == 0 { v = now_unix(); let _ = fs::write(&h.since_file, format!("{}\n", v)); }
         v
     };
-    format!("{{\"level\":\"{}\",\"title\":\"{}\",\"detail\":\"{}\",\"net\":\"{}\",\"code\":\"{}\",\"gate\":\"{}\",\"gate_reason\":\"{}\",\"guard\":\"{}\",\"cred\":\"{}\",\"since\":{}}}",
-        level, jesc(&title), jesc(&detail), net_state, code, gate, jesc(&gate_reason), guard, jesc(&cred), since)
+    format!("{{\"level\":\"{}\",\"title\":\"{}\",\"detail\":\"{}\",\"net\":\"{}\",\"code\":\"{}\",\"gate\":\"{}\",\"gate_reason\":\"{}\",\"guard\":\"{}\",\"cred\":\"{}\",\"cnnote\":\"{}\",\"since\":{}}}",
+        level, jesc(&title), jesc(&detail), net_state, code, gate, jesc(&gate_reason), guard, jesc(&cred), jesc(&cnnote), since)
 }
 
 pub(crate) fn cgi_monitor() -> i32 {
@@ -573,7 +581,7 @@ mod tests {
         fs::write(p("ns.json"), "{\"state\":\"online\",\"code\":\"204\",\"age\":\"5\",\"source\":\"cache\"}\n").unwrap();
         let h = HealthPaths {
             ns_json: p("ns.json"), gate_state: p("gate"), guard_state: p("guard"), guard_blocked: p("blocked"),
-            fail_file: p("fail"), since_file: p("since"), cred_files: p("no-creds"),
+            fail_file: p("fail"), since_file: p("since"), cred_files: p("no-creds"), cn_fail_file: p("cnfail"),
         };
         let out = health_json_paths(&h);
         assert!(out.contains("\"net\":\"online\""), "health 应读取 netstate 缓存写入的 monitor.ns.json: {}", out);
@@ -589,12 +597,30 @@ mod tests {
         fs::write(p("blocked"), "install-hold\n").unwrap();
         let h = HealthPaths {
             ns_json: p("ns.json"), gate_state: p("gate"), guard_state: p("guard"), guard_blocked: p("blocked"),
-            fail_file: p("fail"), since_file: p("since"), cred_files: p("no-creds"),
+            fail_file: p("fail"), since_file: p("since"), cred_files: p("no-creds"), cn_fail_file: p("cnfail"),
         };
         let out = health_json_paths(&h);
         assert!(out.contains("\"level\":\"warn\""), "blocked 时健康状态应升级为 warn: {}", out);
         assert!(out.contains("出口看门狗暂停工作"));
         assert!(out.contains("安装中暂停"));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn health_reports_cn_fail_note_only_after_three_days() {
+        let d = tmp_dir("cnnote");
+        let p = |name: &str| d.join(name).to_string_lossy().into_owned();
+        fs::write(p("ns.json"), "{\"state\":\"online\",\"code\":\"204\",\"age\":\"5\",\"source\":\"cache\"}\n").unwrap();
+        fs::write(p("cnfail"), "1798896285 2\n").unwrap();
+        let h = HealthPaths {
+            ns_json: p("ns.json"), gate_state: p("gate"), guard_state: p("guard"), guard_blocked: p("blocked"),
+            fail_file: p("fail"), since_file: p("since"), cred_files: p("no-creds"), cn_fail_file: p("cnfail"),
+        };
+        let out_short = health_json_paths(&h);
+        assert!(out_short.contains("\"cnnote\":\"\""));
+        fs::write(p("cnfail"), "1798896285 3\n").unwrap();
+        let out_long = health_json_paths(&h);
+        assert!(out_long.contains("国内地址清单更新已连续 3 天全部更新源不可达"));
         let _ = fs::remove_dir_all(&d);
     }
 

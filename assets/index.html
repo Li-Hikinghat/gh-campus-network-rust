@@ -15,6 +15,7 @@
   header{display:flex;align-items:baseline;gap:14px;margin-bottom:16px;flex-wrap:wrap}
   h1{font-size:18px;margin:0;font-weight:600}
   .meta{color:var(--dim);font-size:12px}
+  .cnnote{color:#ff5d5d;font-size:11px;font-weight:400;font-variant-numeric:tabular-nums}
   .grid{display:grid;gap:14px;grid-template-columns:repeat(auto-fit,minmax(260px,1fr))}
   .card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px 16px;
         transition:border-color .2s}
@@ -131,6 +132,7 @@
   <span class="meta">运行 <b id="uptime">—</b></span>
   <span class="meta">刷新 <b id="ivhead">2.0</b> 秒</span>
   <span class="meta" id="clock"></span>
+  <small class="cnnote" id="cnnote" hidden></small>
 </header>
 
 <div id="secnote" class="secnote" hidden><b>凭据</b><span id="secnote_txt"></span></div>
@@ -681,6 +683,14 @@ async function tick() {
     setText(document.getElementById('state'),
       bad ? (d.health.level === 'down' ? '断网' : '异常') : '实时');
     setText(document.getElementById('clock'), new Date().toLocaleTimeString('zh-CN'));
+    const cnnoteEl = document.getElementById('cnnote');
+    const cnnoteText = d.health && d.health.cnnote;
+    if (cnnoteText) {
+      cnnoteEl.hidden = false;
+      setText(cnnoteEl, cnnoteText);
+    } else {
+      cnnoteEl.hidden = true;
+    }
 
     // 凭据文件权限/属主不合格：单独一行提示，不混进"为什么没网"的横幅。
     // 判定在路由器上（monitor-health.sh 的 cred 字段），这里只用文本显示。

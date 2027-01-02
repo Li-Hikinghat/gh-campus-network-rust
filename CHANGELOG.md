@@ -8,6 +8,10 @@
 
 ## Rust 版变更
 
+### 未发布 - 2027-01-02
+
+- netscope 每日更新增强：新增 `daily` 子命令供 cron 在 03:47 启动，先随机等待 0–3600 秒，实际运行落在 03:47–04:47（围绕 04:17 抖动 ±30 分钟）；下载前先读外网状态码，只有 `online` 才进入站点选择，不通则每 30 分钟重读，最晚到 12:00，仍不通跳过当天。新增一个大陆备用站与一个境外备用站，按“主站 → 大陆 → 境外”顺序尝试；全部不可达时冷却 60–120 秒按状态码确认在线后重试主站一次，仍失败则跳过当天并保留现有清单；连续 3 天全部地址不可达时在面板时间数字后显示红色小字提示人工介入。每日更新前只读本机 `/proc/net/if_inet6`（本地非回环接口上 scope 为全局且属于 `2000::/3`，可用 `NS_V6_IF` 限定接口），不发外部探测；检测到公网 IPv6 时一并下载国内 IPv6 网段到 `/etc/netscope/cn6.txt`（只保存，不参与 IPv4 限速规则）。`monitor` 健康 JSON 新增 `cnnote` 字段，面板 `index.html` 在时间后面显示红色提示；`netscope.env.example`、SKILL 选做 H、`reference/netscope.md` 同步。
+
 ### 未发布 - 2027-01-01
 
 - 新增境外非白名单限速（选做 H，netscope）：`campusnet netscope` 支持 `sync` / `tick` / `observe` / `enforce` / `off` / `down` / `update-cn` / `status`。按目的地址把流量分为白名单设备（`NS_WL`，静态 IP 与 DHCP 租约主机名动态匹配）、edge-dns 钉住地址（`NS_EDGE`）、Apple/Microsoft 网段（`NS_BIG3`）、国内 IPv4 网段（`NS_CN`，每日 04:17 更新）、本地网段（`NS_LOCAL`）与“其他境外”；`enforce` 模式仅对“其他境外”进出双向按设备做 10 KB/s（突发 20 KB）令牌桶限速，`observe` 模式只做计数，`off` 只拆规则跳转。mangle `PREROUTING` 在 `UA3F` 之前插入 `NS_ENF_SKIP`，filter `FORWARD` 挂 `NS_ENF_OUT` / `NS_ENF_IN` 并按固定顺序放行后 hashlimit 丢弃超额包；7 个 ipset 集合通过临时集合、条目数校验与 `ipset swap` 原子重建。`campusnet install` 生成兼容包装 `/usr/libexec/netscope.sh`、init 脚本 `/etc/init.d/netscope` 与 fw3 钩子 `/etc/firewall.netscope.dsh`；新增 `scripts/netscope.env.example` 与 `reference/netscope.md`，SKILL 选做 H、README、TREE 同步。
